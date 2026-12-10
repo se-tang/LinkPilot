@@ -147,6 +147,49 @@ class WatchTaskTest(unittest.TestCase):
         db.watch_task_delete(task2['id'], purge=True)
         self.assertEqual(conn.execute('SELECT COUNT(*) c FROM ping_watch').fetchone()['c'], 1)
 
+    def test_reconcile_on_machine_delete_and_role_change(self):
+        b1, b2 = self.backends[0]['id'], self.backends[1]['id']
+        tid = self.target['id']
+        # 1. 删除部分参与节点：保留剩余节点，任务继续运行并更新 probe_count
+        task, _ = db.watch_task_create({
+            'name': 'A-task', 'mode': 'A', 'backend_ids': [b1, b2], 'target_ids': [tid]})
+        db.delete_machine(b2)
+        cur = db.watch_task_get(task['id'])
+        self.assertEqual(cur['backend_ids'], [b1])
+        self.assertEqual(cur['target_ids'], [tid])
+        self.assertEqual(cur['status'], 'running')
+        self.assertEqual(cur['probe_count'], 1)
+
+        # 2. 删除目标机器：清空 target_ids 并自动停止，不允许无目标启动
+        db.delete_machine(tid)
+        cur = db.watch_task_get(task['id'])
+        self.assertEqual(cur['target_ids'], [])
+        self.assertEqual(cur['status'], 'stopped')
+        with self.assertRaises(ValueError):
+            db.watch_task_action(task['id'], 'start')
+
+        # 3. 目标机器角色改为 backend：同样从模式 A 的 target_ids 移除并停用
+        t_new = make_machine('t-new', 'target', '东京')
+        task_b, _ = db.watch_task_create({
+            'name': 'A-role', 'mode': 'A', 'backend_ids': [b1], 'target_ids': [t_new['id']]})
+        db.update_machine(t_new['id'], {
+            'name': 't-new', 'role': 'backend', 'region': '东京', 'bandwidth': '500M'})
+        cur_b = db.watch_task_get(task_b['id'])
+        self.assertEqual(cur_b['target_ids'], [])
+        self.assertEqual(cur_b['status'], 'stopped')
+
+        # 4. 历史遗留脏数据（未走 delete_machine）：init_db 时也能自动修复
+        conn = db.get_db()
+        conn.execute(
+            "INSERT INTO watch_tasks (name, mode, status, backend_ids, target_ids, interval_seconds) "
+            f"VALUES ('legacy', 'A', 'running', '[{b1}, 999]', '[888]', 10)")
+        conn.commit()
+        db.init_db()
+        legacy = next(t for t in db.watch_tasks_list() if t['name'] == 'legacy')
+        self.assertEqual(legacy['backend_ids'], [b1])
+        self.assertEqual(legacy['target_ids'], [])
+        self.assertEqual(legacy['status'], 'stopped')
+
 
 class WatchPlanTest(unittest.TestCase):
     def setUp(self):

@@ -609,12 +609,20 @@ const GEO = (() => {
     const best = bestLink ? linkRtt(bestLink) : null;
     const bestColor = bestLink ? linkRating(bestLink).color : 'var(--muted)';
     hud.classList.toggle('empty', !links.length);
+    let emptyMsg = '还没有已完成的测试';
+    if (source !== 'test') {
+      const tasks = (daily && daily.tasks) || [];
+      const running = tasks.filter(t => t.status === 'running').length;
+      if (!tasks.length) emptyMsg = '当前视图暂无监控任务';
+      else if (!running) emptyMsg = '当前任务未运行（点「监控任务」启动或编辑）';
+      else emptyMsg = '监控任务运行中，等待节点上报数据…';
+    }
     hud.innerHTML = links.length ? `
       <div class="hud-k"><b>${good.length}<small>/${links.length}</small></b><span>在线链路</span></div>
       <div class="hud-k"><b style="color:${avg == null ? 'var(--muted)' : 'var(--text)'}">${avg == null ? '—' : Math.round(avg)}<small>ms</small></b><span>平均 RTT</span></div>
       <div class="hud-k"><b style="color:${bestColor}">${best == null ? '—' : Math.round(best)}<small>ms</small></b><span>最佳</span></div>
       <div class="hud-k"><b class="${bad ? 'bad' : 'okc'}">${bad}</b><span>异常</span></div>`
-      : `<div class="hud-empty">${source === 'test' ? '还没有已完成的测试' : '当前视图暂无监控链路'}</div>`;
+      : `<div class="hud-empty">${emptyMsg}</div>`;
   }
 
   // 选择不与已占用区域重叠的位置（贪心）；全部冲突时返回重叠最少者
@@ -783,7 +791,7 @@ const GEO = (() => {
       const sel = selected === l.key ? ' class="sel"' : '';
       const sub = [l.from.region, l.from.isp, l.from.bw].filter(Boolean).join(' · ');
       const taskTxt = source === 'daily' && !taskFilter && l.task_name ? `<em>${esc(l.task_name)}</em>` : '';
-      const noCoord = !l.from.c ? ' <span class="geo-status stale">未上图</span>' : '';
+      const noCoord = (!l.from.c || !l.to.c) ? ' <span class="geo-status stale">未上图</span>' : '';
       const rttMain = linkRtt(l) != null ? Math.round(linkRtt(l)) : null;
       const rttLast = l.rtt != null ? Math.round(l.rtt) : null;
       const bar = rttMain == null ? 0 : Math.max(4, Math.min(100, rttMain / RTT_SCALE * 100));
@@ -1265,10 +1273,13 @@ const GEO = (() => {
 
   function renderWatchList(tasks) {
     $('watchTaskBody').innerHTML = tasks.map(t => {
+      const missing = !t.backend_ids.length
+        ? ' <span class="geo-status down">缺少节点</span>'
+        : (t.mode === 'A' && !t.target_ids.length ? ' <span class="geo-status down">缺少目标</span>' : '');
       const st = t.status === 'running'
         ? '<span class="geo-status ok"><i class="geo-live-dot"></i>运行中</span>'
         : t.status === 'paused' ? '<span class="geo-status warn">已暂停</span>'
-        : '<span class="geo-status stale">已停止</span>';
+        : '<span class="geo-status stale">已停止</span>' + missing;
       const rel = t.mode === 'A'
         ? `${t.backend_ids.length} 台 → ${t.target_ids.length} 目标 · ${t.probe_count} 条`
         : `${t.backend_ids.length} 台 → 面板 · ${t.probe_count} 条`;

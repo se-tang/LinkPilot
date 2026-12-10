@@ -380,6 +380,7 @@ def init_db():
     _secure_data_files()
     repair_incomplete_items()
     mark_stale_runs()
+    reconcile_watch_tasks()
     ensure_auth()
 
 
@@ -700,6 +701,7 @@ def update_machine(mid, f):
                (f['name'], f['role'], f['region'], f['bandwidth'],
                 (f.get('isp') or '').strip(), (f.get('lat') or '').strip(),
                 (f.get('lng') or '').strip(), (f.get('addr_override') or '').strip(), mid))
+    reconcile_watch_tasks(db, commit=False)
     db.commit()
     return get_machine(mid)
 
@@ -1020,6 +1022,7 @@ def delete_machine(mid, payload='', sig=''):
     db.execute('DELETE FROM agent_reg_codes WHERE machine_id=?', (mid,))
     db.execute('DELETE FROM ping_watch WHERE machine_id=? OR dest_id=?', (mid, mid))
     db.execute('DELETE FROM ping_watch_minute WHERE machine_id=? OR dest_id=?', (mid, mid))
+    reconcile_watch_tasks(db, commit=False)
     db.commit()
 
 
@@ -1730,6 +1733,32 @@ def _watch_task_row(row):
     return t
 
 
+def reconcile_watch_tasks(db=None, commit=True):
+    """清理监控任务中已删除或角色不再匹配的机器 ID；若缺少必需节点则自动停止。"""
+    conn = db or get_db()
+    roles = {r['id']: r['role'] for r in conn.execute(
+        'SELECT id, role FROM machines').fetchall()}
+    rows = conn.execute(
+        'SELECT id, mode, status, backend_ids, target_ids '
+        'FROM watch_tasks WHERE archived=0').fetchall()
+    changed = False
+    for r in rows:
+        t = _watch_task_row(r)
+        backends = [mid for mid in t['backend_ids'] if mid in roles]
+        targets = ([tid for tid in t['target_ids'] if roles.get(tid) == 'target']
+                   if t['mode'] == 'A' else [])
+        broken = (not backends) or (t['mode'] == 'A' and not targets)
+        status = 'stopped' if (broken and t['status'] != 'stopped') else t['status']
+        if backends != t['backend_ids'] or targets != t['target_ids'] or status != t['status']:
+            conn.execute(
+                'UPDATE watch_tasks SET backend_ids=?, target_ids=?, status=?, '
+                "updated_at=datetime('now','localtime') WHERE id=?",
+                (json.dumps(backends), json.dumps(targets), status, t['id']))
+            changed = True
+    if changed and commit:
+        conn.commit()
+
+
 def watch_tasks_list(include_archived=False):
     sql = 'SELECT * FROM watch_tasks'
     if not include_archived:
@@ -1848,6 +1877,11 @@ def watch_task_action(tid, action):
               'stop': 'stopped'}.get(str(action).strip().lower())
     if not status:
         raise ValueError(f'不支持的任务操作：{action}')
+    if status == 'running':
+        if not cur['backend_ids']:
+            raise ValueError('参与机器已全部删除或失效，请先编辑重新选择节点')
+        if cur['mode'] == 'A' and not cur['target_ids']:
+            raise ValueError('目标机器已删除或角色已变更，请先编辑重新选择目标')
     db = get_db()
     db.execute("UPDATE watch_tasks SET status=?, updated_at=datetime('now','localtime') "
                'WHERE id=?', (status, tid))
