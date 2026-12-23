@@ -1373,8 +1373,7 @@ function renderRunDetail(d) {
     if (it.status === 'done') {
       content = [mt.ping_block, mt.up_block, mt.down_block].filter(Boolean).join('\n\n') || '（无输出）';
     } else {
-      content = ['测试失败: ' + (it.error || it.status), it.up_raw, it.down_raw]
-        .filter(Boolean).join('\n\n');
+      content = '测试失败';
     }
     return `<details>
       <summary>后端机器${i + 1}：${esc(it.machine_name)}（${esc(it.machine_region) || '未标记'} · ${esc(it.machine_bandwidth) || '未标记'} · ${esc(it.machine_host)}）</summary>

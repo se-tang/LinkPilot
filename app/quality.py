@@ -737,17 +737,18 @@ def build_report(run, target, items):
         ])
 
         blocks = []
-        if it.get('status') == 'done' and it.get('metrics'):
-            mt = json.loads(it['metrics'])
-            blocks = [mt.get('ping_block'), mt.get('up_block'), mt.get('down_block')]
-        if not any(blocks):
-            if it.get('status') != 'done':
-                blocks.append(f"测试失败：{it.get('error') or it.get('status') or '未知错误'}")
-            for label, field in (('Ping', 'ping_raw'), ('上行', 'up_raw'), ('下行', 'down_raw')):
-                raw = str(it.get(field) or '').strip()
-                if raw:
-                    blocks.append(f'{label}原文：\n{raw}')
-        body = '\n\n'.join(str(block).strip() for block in blocks if block)
-        lines.extend([body or '（无输出）', '```'])
+        if it.get('status') == 'done':
+            if it.get('metrics'):
+                mt = json.loads(it['metrics'])
+                blocks = [mt.get('ping_block'), mt.get('up_block'), mt.get('down_block')]
+            if not any(blocks):
+                for label, field in (('Ping', 'ping_raw'), ('上行', 'up_raw'), ('下行', 'down_raw')):
+                    raw = str(it.get(field) or '').strip()
+                    if raw:
+                        blocks.append(f'{label}原文：\n{raw}')
+            body = '\n\n'.join(str(block).strip() for block in blocks if block) or '（无输出）'
+        else:
+            body = '测试失败'
+        lines.extend([body, '```'])
 
     return mask_report_text('\n'.join(lines))

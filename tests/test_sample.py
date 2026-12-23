@@ -163,7 +163,9 @@ def test_report():
     assert '### 原始数据' in report
     assert '#### 后端机器1：HK-01（香港 · 500M · 5.6.*.* · 连接端口 5201）' in report
     assert 'rtt min/avg/max/mdev = 144.239/144.402/146.898/0.255 ms' in report
-    assert 'iperf3: error - unable to connect' in report
+    assert '#### 后端机器2：JP-02（东京 · 200M · 9.9.*.* · 连接端口 5201）\n\n```\n测试失败\n```' in report
+    assert 'iperf3: error - unable to connect' not in report
+    assert '上行原文：' not in report
     assert '诊断详情' not in report
     print('---- 报告预览 ----')
     print(report)
