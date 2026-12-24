@@ -196,7 +196,13 @@ class RunTest(unittest.TestCase):
         run, items = self.execute('split')
         self.assertEqual(run['status'], 'finished', run['log'][-500:])
         self.assertTrue(any(len(i['metrics_obj']['ping_segments']) == 2 for i in items))
-        self.assertIn('分段合并', run['report'])
+        self.assertNotIn('分段合并', run['report'])
+        for i in items:
+            if len(i['metrics_obj']['ping_segments']) > 1:
+                lines = i['metrics_obj']['ping_block'].splitlines()
+                self.assertEqual(len(lines), 2, i['metrics_obj']['ping_block'])
+                self.assertIn(f"{i['metrics_obj']['pkts_transmitted']} packets transmitted,", lines[0])
+                self.assertIn('rtt min/avg/max/mdev =', lines[1])
         self.assertTrue(any(t[1] == 'ping' for t in self.trace[:next(
             i for i,t in enumerate(self.trace) if t[1] == 'iperf_client' and t[2]['reverse'])]))
         self.assertEqual(sorted(i['metrics_obj']['lane_order'] for i in items), list(range(1, 6)))

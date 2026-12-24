@@ -265,6 +265,9 @@ def parse_ping(out):
     m = re.search(r'([\d.]+)%\s*packet loss', out or '')
     if m:
         r['loss_pct'] = float(m.group(1))
+    m = re.search(r'\btime\s+(\d+)ms\b', out or '')
+    if m:
+        r['time_ms'] = int(m.group(1))
     m = re.search(r'=\s*([\d.]+)\/([\d.]+)\/([\d.]+)(?:/([\d.]+))?\s*ms', out or '')
     if m:
         r['rtt_min'] = float(m.group(1))
@@ -294,6 +297,8 @@ def merge_ping(parts, expected):
         raise ValueError('Ping 总发送数不匹配')
     result = {'pkts_transmitted': sent, 'pkts_received': received,
               'loss_pct': (sent - received) * 100 / sent, 'ping_segments': parts}
+    if all(p.get('time_ms') is not None for p in parts):
+        result['time_ms'] = sum(int(p['time_ms']) for p in parts)
     valid = [p for p in parts if p['pkts_received']]
     if valid and all('rtt_avg' in p for p in valid):
         avg = sum(p['pkts_received'] * p['rtt_avg'] for p in valid) / received
@@ -314,6 +319,32 @@ def ping_block(out):
         if 'packets transmitted' in s or s.startswith('rtt ') or s.startswith('round-trip '):
             keep.append(s)
     return '\n'.join(keep)
+
+
+def merged_ping_block(mt, ping_raw=''):
+    """把分段合并后的 Ping 指标格式化成与单段一致的两行汇总。"""
+    sent = mt.get('pkts_transmitted')
+    recv = mt.get('pkts_received')
+    if sent is None or recv is None:
+        return ''
+    loss = mt.get('loss_pct')
+    if loss is None:
+        loss = (sent - recv) * 100 / sent if sent else 0
+    time_ms = mt.get('time_ms')
+    if time_ms is None and ping_raw:
+        times = [int(x) for x in re.findall(r'\btime\s+(\d+)ms\b', ping_raw)]
+        if times:
+            time_ms = sum(times)
+    time_part = f', time {int(time_ms)}ms' if time_ms is not None else ''
+    lines = [f'{int(sent)} packets transmitted, {int(recv)} received, {fmt_num(loss, 2)}% packet loss{time_part}']
+    if all(mt.get(k) is not None for k in ('rtt_min', 'rtt_avg', 'rtt_max')):
+        header = 'rtt min/avg/max'
+        vals = f"{float(mt['rtt_min']):.3f}/{float(mt['rtt_avg']):.3f}/{float(mt['rtt_max']):.3f}"
+        if mt.get('mdev_ms') is not None:
+            header += '/mdev'
+            vals += f"/{float(mt['mdev_ms']):.3f}"
+        lines.append(f'{header} = {vals} ms')
+    return '\n'.join(lines)
 
 
 def parse_metrics(ping_raw, up_raw, down_raw, omit=0, *, ping_parts=None, expected=None):
@@ -361,10 +392,9 @@ def parse_metrics(ping_raw, up_raw, down_raw, omit=0, *, ping_parts=None, expect
         mt[f'{tag}_cv_pct'] = st['cv_pct'] if st else None
         mt[f'{tag}_p95_mbits'] = st['p95_mbits'] if st else None
     mt['omit_seconds'] = int(omit or 0)
-    mt['ping_block'] = ping_block(ping_raw)
-    if ping_parts and len(ping_parts) > 1:
-        mt['ping_block'] = ('Ping 分段合并：' + ' + '.join(str(p['pkts_transmitted'])
-                            for p in ping_parts) + f' 包，共 {expected} 包\n' + mt['ping_block'])
+    mt['ping_block'] = (merged_ping_block(mt, ping_raw)
+                        if ping_parts and len(ping_parts) > 1
+                        else ping_block(ping_raw))
     mt['up_block'] = json_block(us, ur) if up_json else summary_block(up_raw)
     mt['down_block'] = json_block(ds, dr) if down_json else summary_block(down_raw)
     return mt
@@ -676,6 +706,10 @@ def refresh_item_rating(item, run):
             metrics[key] = updated or '\n'.join(
                 LEGACY_IPERF_LINE_RE.sub('', line) for line in lines
                 if not STABILITY_LINE_RE.match(line))
+    if len(metrics.get('ping_segments') or []) > 1:
+        merged = merged_ping_block(metrics, item.get('ping_raw') or '')
+        if merged:
+            metrics['ping_block'] = merged
     evaluate(metrics, item, run)
     item['metrics'] = json.dumps(metrics, ensure_ascii=False)
     item['metrics_obj'] = metrics
@@ -860,7 +894,10 @@ def build_report(run, target, items):
         if it.get('status') == 'done':
             if it.get('metrics'):
                 mt = json.loads(it['metrics'])
-                blocks = [mt.get('ping_block'), mt.get('up_block'), mt.get('down_block')]
+                ping_text = (merged_ping_block(mt, it.get('ping_raw') or '')
+                             if len(mt.get('ping_segments') or []) > 1
+                             else mt.get('ping_block'))
+                blocks = [ping_text, mt.get('up_block'), mt.get('down_block')]
             if not any(blocks):
                 for label, field in (('Ping', 'ping_raw'), ('上行', 'up_raw'), ('下行', 'down_raw')):
                     raw = str(it.get(field) or '').strip()
