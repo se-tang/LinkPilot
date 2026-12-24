@@ -1,5 +1,6 @@
 """iperf3 / ping 输出解析、线路质量评价、Markdown 报告生成。"""
 import json
+import math
 import re
 
 # iperf3 汇总行。TCP： [  5] 0.00-10.00 sec 163 MBytes 137 Mbits/sec 0        sender
@@ -19,6 +20,7 @@ STABILITY_LINE_RE = re.compile(r'^\s*#\s*稳定性[：:]')
 # 项目自定义的初始经验阈值，不是行业标准。后续应根据真实线路样本校准。
 RATING_THRESHOLDS = {
     'loss_pct': {'warn': 0.1, 'bad': 1.0, 'critical': 3.0},
+    'retr_per_gib': {'warn': 500, 'min_count': 10},
     'throughput_pct': {'warn': 85.0, 'bad': 65.0, 'critical': 40.0},
     'throughput_abs_mbps': {'warn': 300.0, 'bad': 100.0, 'critical': 20.0},
 }
@@ -53,6 +55,8 @@ def _to_mb(val, unit):
         return v * 1024.0
     if u.startswith('k'):
         return v / 1024.0
+    if u == 'bytes':
+        return v / 1048576.0
     return v
 
 
@@ -100,8 +104,10 @@ def parse_iperf_json(out):
             pass
         if retr and node.get('retransmits') is not None:
             try:
-                out_entry['retr'] = int(node['retransmits'])
-            except (TypeError, ValueError):
+                count = int(node['retransmits'])
+                if count >= 0:
+                    out_entry['retr'] = count
+            except (TypeError, ValueError, OverflowError):
                 pass
         return out_entry
 
@@ -325,18 +331,22 @@ def parse_metrics(ping_raw, up_raw, down_raw, omit=0, *, ping_parts=None, expect
     mt['up_receiver_mbits'] = ur['mbits'] if ur else None
     mt['down_sender_mbits'] = ds['mbits'] if ds else None
     mt['down_receiver_mbits'] = dr['mbits'] if dr else None
-    mt['up_sender_transfer_mb'] = us['transfer_mb'] if us else None
-    mt['up_receiver_transfer_mb'] = ur['transfer_mb'] if ur else None
-    mt['down_sender_transfer_mb'] = ds['transfer_mb'] if ds else None
-    mt['down_receiver_transfer_mb'] = dr['transfer_mb'] if dr else None
+    mt['up_sender_transfer_mb'] = us.get('transfer_mb') if us else None
+    mt['up_receiver_transfer_mb'] = ur.get('transfer_mb') if ur else None
+    mt['down_sender_transfer_mb'] = ds.get('transfer_mb') if ds else None
+    mt['down_receiver_transfer_mb'] = dr.get('transfer_mb') if dr else None
     transfers = [mt.get('up_sender_transfer_mb'), mt.get('down_sender_transfer_mb')]
     transfers = [float(v) for v in transfers if v is not None]
     mt['transfer_total_mb'] = sum(transfers) if transfers else None
     # 上行取正向测试的 sender，下行取 -R 测试的 receiver
     mt['up_mbits'] = mt['up_sender_mbits']
     mt['down_mbits'] = mt['down_receiver_mbits']
-    retrs = [e['retr'] for e in (us, ds) if e and e.get('retr') is not None]
-    mt['retr_total'] = sum(retrs) if retrs else None
+    # 部分发送端不提供 Retr。分母只用上报过 Retr 的方向，避免被另一方向的流量稀释。
+    measured = [e for e in (us, ds) if e and e.get('retr') is not None]
+    mt['retr_total'] = sum(e['retr'] for e in measured) if measured else None
+    mt['retr_transfer_mb'] = (sum(e['transfer_mb'] for e in measured)
+                              if measured and all((e.get('transfer_mb') or 0) > 0 for e in measured)
+                              else None)
     # UDP：丢包与抖动只有接收端统计得准（发送端恒为 0），上下行都取 receiver 那一行
     for tag, rcv in (('up', ur), ('down', dr)):
         udp = rcv if (rcv and 'loss_pct' in rcv) else None
@@ -438,7 +448,7 @@ def _issue_text(tag):
         '存在丢包': '先检查链路拥塞、目标机防火墙和端口限速。',
         'RTT 偏高': '核对跨区路由、目标机负载和中间网络延迟。',
         '抖动偏高': '重点检查拥塞、队列和 NAT 设备稳定性。',
-        '重传偏高': '结合丢包与拥塞情况排查链路质量和限速。',
+        '重传偏高': '吞吐已达标，建议在不同时段复测，观察重传是否持续偏高。',
         '上行吞吐偏低': '核对上行标称带宽、限速和发送端负载。',
         '下行吞吐偏低': '核对下行标称带宽、限速和接收端负载。',
         '传输损耗': '检查接收端是否存在丢包、拥塞或链路异常。',
@@ -450,10 +460,28 @@ def _issue_text(tag):
     }.get(tag, '查看诊断详情和原始输出进一步定位。')
 
 
-def evaluate(mt, machine, run=None):
-    """按丢包和上下行吞吐计算 S/A/B/C 评级。
+def _tcp_retransmissions(mt):
+    """返回重传次数及每 GiB 重传次数；旧记录缺少分方向统计时使用发送总量。"""
+    try:
+        count = float(mt.get('retr_total'))
+    except (TypeError, ValueError, OverflowError):
+        return None, None
+    if not count.is_integer() or count < 0:
+        return None, None
+    try:
+        mib = float(mt.get('retr_transfer_mb', mt.get('transfer_total_mb')))
+    except (TypeError, ValueError, OverflowError):
+        return int(count), None
+    if not math.isfinite(mib) or mib <= 0:
+        return int(count), None
+    density = count * 1024 / mib
+    return int(count), density if math.isfinite(density) else None
 
-    RTT、mdev、重传只作为展示/诊断信息，不参与等级计算，也不会因缺失而返回数据不足。
+
+def evaluate(mt, machine, run=None):
+    """按丢包和上下行吞吐计算 S/A/B/C 评级，TCP 重传最多追加一次轻度警告。
+
+    RTT、mdev 仅展示，缺失重传数据不影响评级。
     阈值集中在 RATING_THRESHOLDS，属于项目初始经验值，不是行业标准。
     """
     run = run or {}
@@ -540,14 +568,32 @@ def evaluate(mt, machine, run=None):
 
     rtt = mt.get('rtt_avg')
     mdev = mt.get('mdev_ms')
-    retr = mt.get('retr_total')
     info('RTT（仅展示）',
          f'RTT 平均 {fmt_num(rtt)} ms，不参与评级' if rtt is not None else '未提供 RTT，不影响评级')
     info('抖动（仅展示）',
          f'抖动 {fmt_num(mdev, 2)} ms，不参与评级' if mdev is not None else '未提供抖动，不影响评级')
-    if not mt.get('udp'):
-        info('重传（仅展示）',
-             f'重传 {int(retr)} 次，不参与评级' if retr is not None else '未提供重传数据，不影响评级')
+    retr_note = ''
+    if not (mt.get('udp') or run.get('udp')):
+        count, density = _tcp_retransmissions(mt)
+        limits = RATING_THRESHOLDS['retr_per_gib']
+        if count is None:
+            info('TCP 重传', '未提供有效重传数据，不影响评级')
+        elif count == 0:
+            add('TCP 重传', 'ok', '无重传，不扣分', value=density)
+            if not issues:
+                retr_note = '无重传'
+        elif density is None:
+            info('TCP 重传', f'重传 {count} 次，缺少有效传输量，不扣分')
+            retr_note = '重传未计分'
+        else:
+            # 不按总次数给高速链路扣分，也不让小流量下的零星重传被放大。
+            high = count >= limits['min_count'] and density >= limits['warn']
+            retr_note = '重传偏高' if high else '重传正常'
+            text = (f'重传 {count} 次，约 {fmt_num(density)} 次/GiB；'
+                    f"达到 {limits['min_count']} 次且每 GiB 达到 {limits['warn']} 次才扣 1 分。")
+            add('TCP 重传', 'warn' if high else 'ok',
+                text + ('本次扣 1 分' if high else '本次不扣分'),
+                '重传偏高' if high else None, density)
 
     missing = list(dict.fromkeys(missing))
     if missing:
@@ -565,7 +611,7 @@ def evaluate(mt, machine, run=None):
         summary = '数据不足'
         advice = '缺少丢包或上下行结果，暂不能给出可靠等级，请查看诊断并复测。'
     elif code == 'S':
-        summary = '表现正常'
+        summary = '吞吐达标' if retr_note else '表现正常'
         advice = '丢包、上行吞吐和下行吞吐均处于当前经验阈值内。'
     else:
         primary = max(issues, key=lambda x: x['score']) if issues else None
@@ -573,19 +619,21 @@ def evaluate(mt, machine, run=None):
         has_loss = '存在丢包' in issue_tags
         has_up = '上行吞吐偏低' in issue_tags
         has_down = '下行吞吐偏低' in issue_tags
-        if has_loss and (has_up or has_down):
-            summary = '丢包且吞吐偏低'
-        elif has_loss:
-            summary = '存在丢包'
-        elif has_up and has_down:
+        if has_up and has_down:
             summary = '上下行吞吐偏低'
         elif has_up:
             summary = '上行吞吐偏低'
         elif has_down:
             summary = '下行吞吐偏低'
         else:
-            summary = '质量一般'
+            summary = ''
+        if has_loss:
+            summary = '丢包且' + summary if summary else '存在丢包'
+        elif not summary:
+            summary = '吞吐达标'
         advice = _issue_text(primary['tag']) if primary else '查看诊断详情进一步定位。'
+    if retr_note and (code != '?' or '重传偏高' in tags):
+        summary += '，' + retr_note
     detail = '；'.join(d['text'] for d in diagnostics)
     mt.update({
         'throughput_baseline_mbps': labeled,

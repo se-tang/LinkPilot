@@ -1168,6 +1168,24 @@ def recent_lane_seconds(run):
     return samples[::-1]
 
 
+def throughput_history(days):
+    """按面板本地时间聚合已完成的后端测量，最多返回 72 个时间桶，不传原始日志。"""
+    seconds = {1: 1200, 7: 10800, 30: 43200}[days]
+    end = datetime.datetime.now().replace(microsecond=0)
+    start = end - datetime.timedelta(days=days)
+    rows = get_db().execute("""
+        SELECT min(:last, (strftime('%s', r.created_at) - strftime('%s', :start)) / :step) AS slot,
+               avg(json_extract(i.metrics, '$.down_mbits')) AS down,
+               avg(json_extract(i.metrics, '$.up_mbits')) AS up
+        FROM runs r JOIN run_items i ON i.run_id = r.id
+        WHERE r.created_at BETWEEN :start AND :end AND r.status IN ('finished', 'partial')
+          AND i.status = 'done' AND json_valid(i.metrics)
+        GROUP BY slot ORDER BY slot
+    """, {'start': str(start), 'end': str(end), 'step': seconds,
+            'last': days * 86400 // seconds - 1})
+    return {'end': str(end), 'step': seconds, 'points': [dict(row) for row in rows]}
+
+
 def get_runs(limit=50):
     # 列表接口只返回摘要。历史日志/报告可能有上百 KB，逐条塞进列表会让每次
     # 自动刷新传输数 MB 数据，完整内容应由 /api/runs/<id> 按需读取。

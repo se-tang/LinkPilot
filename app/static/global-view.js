@@ -218,12 +218,17 @@ const GEO = (() => {
   };
 
   // Natural Earth I 投影（与底图同一公式），单位坐标 → 画布像素
-  const PJ = (lon, lat) => {
+  const project = (lon, lat, scale, tx, ty) => {
     const rad = Math.PI / 180, phi = lat * rad, lam = lon * rad;
     const p2 = phi * phi, p4 = p2 * p2;
     const x = lam * (0.8707 - 0.131979 * p2 + p4 * (-0.013791 + p4 * (0.003971 * p2 - 0.001529 * p4)));
     const y = phi * (1.007226 + p2 * (0.015085 + p4 * (-0.044475 + 0.028874 * p2 - 0.005916 * p4)));
-    return [x * S + TX, TY - y * S];
+    return [x * scale + tx, ty - y * scale];
+  };
+  const PJ = (lon, lat) => project(lon, lat, S, TX, TY);
+  const overviewPoint = m => {
+    const ll = coord(m);
+    return ll && project(...ll, 100, 270, 147);
   };
 
   const el = (tag, attrs, parent) => {
@@ -1540,7 +1545,7 @@ const GEO = (() => {
     }
   }
 
-  return {onTab, setSource, setDir, openWatchTasks, closeWatchModal, openWatchForm,
+  return {overviewPoint, onTab, setSource, setDir, openWatchTasks, closeWatchModal, openWatchForm,
           saveWatchTask, toggleChecks, setAutoRefresh,
           // 诊断出口：自动化验证用（正常 UI 不触达）
           __refresh: refresh,

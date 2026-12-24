@@ -508,6 +508,30 @@ class GeoApiTest(unittest.TestCase):
             data3 = c.get('/api/geo/daily?mode=A').get_json()
             self.assertEqual(data3['links'], [])
 
+    def test_overview_time_ranges_and_latest(self):
+        with self.admin(), self.client as c:
+            empty = c.get('/api/overview').get_json()
+            self.assertIsNone(empty['latest'])
+            self.assertEqual(empty['history']['points'], [])
+            self.assertEqual(c.get('/api/overview?days=90').status_code, 400)
+            old = make_run(self.target, [self.backend])
+            rid = make_run(self.target, [self.backend, make_machine('other')], rtt=42)
+            conn = db.get_db()
+            conn.execute("UPDATE runs SET created_at=datetime('now','localtime','-3 days') WHERE id=?", (old,))
+            conn.execute("UPDATE runs SET created_at=datetime('now','localtime','-1 minute') WHERE id=?", (rid,))
+            conn.execute('UPDATE run_items SET metrics=? WHERE machine_name=?',
+                         (json.dumps({'down_mbits': 110, 'up_mbits': 40}), 'other'))
+            conn.commit()
+            for days, count in [(1, 1), (7, 2), (30, 2)]:
+                data = c.get(f'/api/overview?days={days}').get_json()
+                self.assertEqual(data['latest']['run_id'], rid)
+                self.assertEqual(data['latest']['links'][0]['rtt'], 42)
+                points = data['history']['points']
+                self.assertEqual(len(points), count)
+                self.assertEqual(points[-1]['down'], 100)
+                self.assertEqual(points[-1]['up'], 70)
+                self.assertNotIn('log', data['latest'])
+
     def test_geo_test_endpoint(self):
         rid1 = make_run(self.target, [self.backend], rtt=42)
         rid2 = make_run(self.target, [self.backend], rtt=55)

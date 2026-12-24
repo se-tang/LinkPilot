@@ -53,30 +53,6 @@ function toast(msg, ms = 3500, type = '') {
 }
 const errorToast = (msg, ms = 4200) => toast(msg, ms, 'error');
 
-/* 统计卡数字滚动（系统开启"减少动态效果"时直接落值） */
-function setStat(id, target) {
-  const el = $(id);
-  if (!el) return;
-  target = Number(target) || 0;
-  const from = Number(el.dataset.v || 0);
-  el.dataset.v = String(target);
-  if (from === target) { el.textContent = String(target); return; }
-  if (window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches) {
-    el.textContent = String(target);
-    return;
-  }
-  cancelAnimationFrame(el._raf);
-  const t0 = performance.now(), dur = 550;
-  const step = t => {
-    const p = Math.min(1, (t - t0) / dur);
-    el.textContent = Math.round(from + (target - from) * (1 - Math.pow(1 - p, 3)));
-    if (p < 1) el._raf = requestAnimationFrame(step);
-  };
-  el._raf = requestAnimationFrame(step);
-}
-
-/* 统计卡 sparkline：在线/后端/任务用会话内历史，记录数用按日统计 */
-const SPARK_HIST = {sparkStatOnline: [], sparkStatBackends: [], sparkStatSchedules: []};
 function drawSpark(id, data) {
   const svg = $(id);
   if (!svg) return;
@@ -90,14 +66,6 @@ function drawSpark(id, data) {
   const [lastX, lastY] = pts[pts.length - 1];
   svg.innerHTML = `<path d="${smoothPath(pts)}"/><circle cx="${lastX}" cy="${lastY}" r="2.4"/>`;
 }
-function pushSpark(id, v) {
-  const arr = SPARK_HIST[id];
-  if (!arr) return;
-  arr.push(Number(v) || 0);
-  if (arr.length > 24) arr.shift();
-  drawSpark(id, arr);
-}
-
 /* 触觉反馈：支持的设备轻微震动，其余环境静默跳过 */
 function buzz(ms = 8) {
   try { if (navigator.vibrate) navigator.vibrate(ms); } catch (e) {}
@@ -182,7 +150,9 @@ function ratingCellHtml(metrics, status, error) {
 
 function ratingExplanationHtml(metrics, status, error) {
   const info = ratingInfo(metrics, status, error);
-  return `<span class="quality-summary">${esc(info.summary || '—')}</span>`;
+  const retr = info.diagnostics.find(d => d.name === 'TCP 重传');
+  const hint = retr ? ` title="${esc(retr.text)}"` : '';
+  return `<span class="quality-summary"${hint}>${esc(info.summary || '—')}</span>`;
 }
 
 function copyText(text, tip) {
@@ -261,23 +231,8 @@ async function loadMachines(force = false) {
 function renderMachines() {
   const tb = $('machinesBody');
   const onlineCount = MACHINES.filter(m => m.online).length;
-  const backendCount = MACHINES.filter(m => m.role === 'backend' && m.online).length;
-  setStat('statOnline', onlineCount);
-  setStat('statBackends', backendCount);
-  if ($('railOnline')) $('railOnline').textContent = `${onlineCount} / ${MACHINES.length}`;
-  if ($('railBackends')) $('railBackends').textContent = `${backendCount} 台后端可用`;
-  if ($('railOnlineBar')) {
-    const pct = MACHINES.length ? Math.round((onlineCount / MACHINES.length) * 100) : 0;
-    $('railOnlineBar').style.width = `${pct}%`;
-  }
-  if ($('headerPulse')) {
-    const pulse = $('headerPulse');
-    pulse.classList.toggle('is-off', onlineCount === 0);
-    const label = pulse.querySelector('span');
-    if (label) label.textContent = MACHINES.length ? `在线 ${onlineCount}/${MACHINES.length}` : '暂无节点';
-  }
-  pushSpark('sparkStatOnline', onlineCount);
-  pushSpark('sparkStatBackends', backendCount);
+  $('statOnline').innerHTML = `${onlineCount}<small>/ ${MACHINES.length}</small>`;
+  $('navMachineCount').textContent = MACHINES.length;
   renderHomeNodes();
   if ($('machinesSummary')) {
     $('machinesSummary').textContent = MACHINES.length
@@ -957,15 +912,14 @@ function renderRunForm() {
           ? '<span class="v6-yes">有 V6</span>'
           : `<span class="v6-no" style="cursor:help" title="${esc(m.probe_error || '本机未探测到全局 IPv6（NAT 机属正常，测试用面板观测到的出口 IP）')}">无 IPv6</span>`;
         const adv = $('cfgAdvPorts').checked
-          ? `<label class="muted" style="display:flex;align-items:center;gap:4px;font-size:12px"
-                    title="该机器本次连接目标机用的端口（目标机会为它额外起 server）">连接端口
+          ? `<div class="port-field" title="该机器本次连接目标机用的端口（目标机会为它额外起 server）">连接端口
                <input type="number" class="item-port" data-id="${m.id}" value="${esc(runPort(m))}"
-                      min="1" max="65535" step="1" style="width:76px;padding:2px 6px">
-             </label>`
+                      min="1" max="65535" step="1" aria-label="${esc(m.name)} 连接端口">
+             </div>`
           : '';
-        return `<div class="chk run-backend-card">
-          <label class="chk"><input type="checkbox" value="${m.id}"> <span class="rb-name">${esc(m.name)}</span></label>
-          <span class="muted rb-meta">${meta} · ${v6}</span>
+        return `<div class="run-backend-card">
+          <input type="checkbox" id="backend-${m.id}" value="${m.id}">
+          <label for="backend-${m.id}" class="rb-body"><span class="rb-name">${esc(m.name)}</span><span class="muted rb-meta">${meta} · ${v6}</span></label>
           ${adv}
         </div>`;
       }).join('')
@@ -1042,7 +996,7 @@ function updateIpv6Ui() {
       hints.push('该目标机只有 IPv6 地址，已自动选择 IPv6 测试');
     }
     hints.push(`目标机 IPv6：${t6}`);
-    const checked = [...document.querySelectorAll('#backendList input[type=checkbox]')].map(x => Number(x.value));
+    const checked = [...document.querySelectorAll('#backendList input[type=checkbox]:checked')].map(x => Number(x.value));
     const no6 = MACHINES.filter(m => checked.includes(m.id) && !hasV6(m)).map(m => m.name);
     if (no6.length) hints.push(`⚠️ 以下后端机器未探测到 IPv6，IPv6 测试可能失败：${no6.join('、')}`);
   }
@@ -1197,21 +1151,21 @@ function renderRuns() {
   }).join('');
 }
 
-async function loadRuns() {
+async function loadRuns(refreshHome = false) {
   let runs = [];
   try { runs = await api('/api/runs'); } catch (e) { return; }
+  const latestId = list => list.find(r => ['finished', 'partial'].includes(r.status))?.id;
+  const newResults = !LAST_RUNS_SIG || latestId(runs) !== latestId(ALL_RUNS);
   const sig = JSON.stringify(runs);
-  if (sig === LAST_RUNS_SIG) return;
+  if (sig === LAST_RUNS_SIG) {
+    if (refreshHome) await loadOverview();
+    return;
+  }
   LAST_RUNS_SIG = sig;
   ALL_RUNS = runs;
-  setStat('statRuns', runs.length);
-  const byDay = {};
-  runs.forEach(r => { const d = String(r.created_at || '').slice(0, 10); if (d) byDay[d] = (byDay[d] || 0) + 1; });
-  drawSpark('sparkStatRuns', Object.keys(byDay).sort().slice(-8).map(d => byDay[d]));
   renderRuns();
-  renderHomeActivity();
-  renderHomeWorkspace();
-  renderHome();
+  renderSideRun();
+  if (refreshHome || (newResults && document.body.dataset.appTab === 'home')) loadOverview();
 }
 
 function setRunsFilter(filter) {
@@ -1285,45 +1239,53 @@ function renderRunEvents(events) {
 }
 
 function openRun(id) {
+  if (!Number(id)) return;
+  if (!$('schedDetail').classList.contains('hidden')) closeSchedDetail();
+  document.body.classList.remove('nav-open');
+  $('menu').setAttribute('aria-expanded', 'false');
   CURRENT_RUN = Number(id);
   document.body.classList.add('app-detail-open');
   $('runDetail').classList.remove('hidden');
-  $('runDetail').scrollIntoView({behavior: 'smooth'});
+  window.scrollTo(0, 0);
   $('runDetailTitle').textContent = `测试 #${CURRENT_RUN}`;
   renderPipeline(null);
   $('runDetailMeta').textContent = '正在加载测试记录…';
   $('logPre').textContent = '';
   $('eventStream').innerHTML = '';
   renderRunSummary(null);
-  $('detailTableBody').innerHTML = '<tr><td colspan="10" class="muted">加载中…</td></tr>';
+  $('detailTableBody').innerHTML = '<tr><td colspan="11" class="muted">加载中…</td></tr>';
   $('rawWrap').innerHTML = '';
   $('reportPre').textContent = '';
   clearTimeout(pollTimer);
-  pollRun();
-  schedulePoll();
+  schedulePoll(0);
 }
 
-function schedulePoll() {
+function schedulePoll(delay = 2000) {
   clearTimeout(pollTimer);
   pollTimer = setTimeout(async () => {
     if (!CURRENT_RUN) return;
+    const id = CURRENT_RUN;
     const d = await pollRun();
+    if (id !== CURRENT_RUN) return;
     if (d && (d.run.status === 'running' || d.run.status === 'pending')) {
       schedulePoll();
     } else {
       loadRuns();
     }
-  }, 2000);
+  }, delay);
 }
 
 async function pollRun() {
   if (!CURRENT_RUN) return null;
   let d;
-  try { d = await api(`/api/runs/${CURRENT_RUN}`); } catch (e) {
+  const requested = CURRENT_RUN;
+  try { d = await api(`/api/runs/${requested}`); } catch (e) {
+    if (requested !== CURRENT_RUN) return null;
     $('runDetailMeta').textContent = '加载失败: ' + e.message;
     toast('测试记录加载失败: ' + e.message);
     return null;
   }
+  if (requested !== CURRENT_RUN) return null;
   const run = d.run;
   renderPipeline(d.pipeline);
   $('runDetailTitle').innerHTML = `测试 #${run.id} <span class="badge ${run.status}">${statusText(run.status)}</span>`;
@@ -1358,6 +1320,25 @@ async function pollRun() {
   return d;
 }
 
+// sent 只在整段通过校验后增加，observed 是当前段的序号，不代表成功回包数。
+function pingProgressHtml(node, count) {
+  const packets = n => Math.max(0, Math.trunc(Number(n)) || 0);
+  const total = packets(count);
+  if (!total || !Number.isFinite(total)) return '—';
+  const confirmed = Math.min(total, packets(node.sent));
+  const size = Math.min(total - confirmed, packets(node.size));
+  const active = node.stage === 'pre' || node.stage === 'post';
+  const observed = active ? Math.min(size, packets(node.observed)) : 0;
+  const current = confirmed + observed;
+  const detail = active && size && size < total ? `本段 ${observed}/${size}`
+    : current > confirmed ? '采样中' : confirmed === total ? '已确认' : '';
+  const label = `Ping 进度 ${current}/${total}，已确认 ${confirmed}/${total}`;
+  return `<div class="status-ping" title="${label}">
+    <div class="status-ping-track" role="progressbar" aria-label="Ping 进度" aria-valuemin="0" aria-valuemax="${total}" aria-valuenow="${current}" aria-valuetext="${label}"><i style="width:${current * 100 / total}%"></i></div>
+    <div class="status-ping-meta"><strong>${current}/${total}</strong><small>${detail}</small></div>
+  </div>`;
+}
+
 function renderRunDetail(d) {
   const udp = !!d.run.udp;
   // UDP 没有重传，那一列改成 UDP 丢包（上/下）
@@ -1370,6 +1351,11 @@ function renderRunDetail(d) {
         const fb = (b.status === 'done' && b.metrics_obj) ? 0 : 1;
         return fa - fb;
       });
+  // 刷新会替换整张表，按 item ID 保存上次的实际宽度，避免每次都从零开始。
+  const previousBars = new Map();
+  for (const row of $('detailTableBody').querySelectorAll('tr[data-ping-id]')) {
+    previousBars.set(row.dataset.pingId, row.querySelector('.status-ping-track i')?.style.width);
+  }
   const rows = items.map((it, i) => {
     const region = esc(it.machine_region) || '—';
     const bw = esc(it.machine_bandwidth) || '—';
@@ -1396,13 +1382,9 @@ function renderRunDetail(d) {
         : /端口预检/.test(rawStage) ? '端口预检'
         : /(上行测试|下行测试)/.test(rawStage) ? 'iperf3 测速'
         : /(Ping|提前 Ping)/i.test(rawStage) ? 'Ping 中' : '执行中';
-      const sent = Number(pp.sent || 0), observed = Number(pp.observed || 0), total = Number(d.run.ping_count || 0);
-      // sent 是已收到并确认的包数；observed 只是 Agent 回传的当前序号，不能当作已确认。
-      const progressValue = Math.min(total, sent);
-      const detail = observed && pp.size ? `本段 ${observed}/${Number(pp.size)}` : '';
       const eta = pp.eta != null ? `约 ${pipeTime(pp.eta)}后测速` : (stageText === '接棒待命' ? '等待前序测速' : '—');
-      const progress = total ? `<div class="status-ping"><progress aria-label="已确认 Ping 包数" value="${progressValue}" max="${total}"></progress><strong>${progressValue}/${total}</strong><small>${detail || '已确认 Ping'}</small></div>` : '—';
-      return `<tr class="result-running">
+      const progress = pingProgressHtml(pp, d.run.ping_count);
+      return `<tr class="result-running" data-ping-id="${it.id}">
         <td>${name}</td><td>${region}</td><td>${bwPair}</td>
         <td><span class="badge running" title="${esc(rawStage)}">${esc(stageText)}</span></td><td>${progress}</td><td class="eta-cell">${esc(eta)}</td>
         <td class="muted">—</td><td class="muted">—</td><td class="muted">—</td><td class="status-note">${esc(stageText === '接棒待命' ? '等待上一台完成后接手' : rawStage)}</td><td class="muted">—</td>
@@ -1415,6 +1397,14 @@ function renderRunDetail(d) {
     </tr>`;
   }).join('');
   $('detailTableBody').innerHTML = rows || '<tr><td colspan="11" class="muted">等待执行...</td></tr>';
+
+  for (const row of $('detailTableBody').querySelectorAll('tr[data-ping-id]')) {
+    const old = previousBars.get(row.dataset.pingId);
+    const bar = row.querySelector('.status-ping-track i');
+    if (old && bar && old !== bar.style.width && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      bar.animate([{width: old}, {width: bar.style.width}], {duration: 240, easing: 'ease-out'});
+    }
+  }
 
   $('rawWrap').innerHTML = items.map((it, i) => {
     const mt = it.metrics_obj || {};
@@ -1553,11 +1543,8 @@ function revealThemeWithSnapshot(nextTheme, origin, finish) {
       clonedNodes[index].scrollLeft = source.scrollLeft;
     });
   });
-  const clonedLabel = page.querySelector('#themeLabel');
   const clonedButton = page.querySelector('#themeBtn');
-  const nextLabel = nextTheme === 'light' ? '深色' : '浅色';
   const nextAction = nextTheme === 'light' ? '切换到深色模式' : '切换到浅色模式';
-  if (clonedLabel) clonedLabel.textContent = nextLabel;
   if (clonedButton) {
     clonedButton.setAttribute('aria-label', nextAction);
     clonedButton.setAttribute('title', nextAction);
@@ -1614,11 +1601,8 @@ function applyTheme(t, origin = null) {
   const change = () => {
     document.body.dataset.theme = t;
     try { localStorage.setItem('fleet-theme', t); } catch (e) {}
-    const label = t === 'light' ? '深色' : '浅色';
     const action = t === 'light' ? '切换到深色模式' : '切换到浅色模式';
-    const labelNode = $('themeLabel');
     const button = $('themeBtn');
-    if (labelNode) labelNode.textContent = label;
     if (button) {
       button.setAttribute('aria-label', action);
       button.setAttribute('title', action);
@@ -1873,10 +1857,8 @@ async function loadSchedules() {
   LAST_SCHEDULES_SIG = sig;
   SCHEDULES = list;
   const enabledCount = SCHEDULES.filter(s => s.enabled).length;
-  setStat('statSchedules', enabledCount);
-  pushSpark('sparkStatSchedules', enabledCount);
+  $('navScheduleCount').textContent = enabledCount;
   renderSchedules();
-  renderHome();
 }
 
 function renderSchedules() {
@@ -1932,136 +1914,134 @@ function renderSchedules() {
   }).join('');
 }
 
-function renderHomeActivity() {
-  const chart = $('homeActivityChart');
-  if (!chart) return;
-  const today = new Date();
-  const days = Array.from({length: 7}, (_, index) => {
-    const day = new Date(today.getFullYear(), today.getMonth(), today.getDate() - 6 + index);
-    const month = String(day.getMonth() + 1).padStart(2, '0');
-    const date = String(day.getDate()).padStart(2, '0');
-    return {key: `${day.getFullYear()}-${month}-${date}`, label: `${day.getMonth() + 1}/${day.getDate()}`, count: 0, finished: 0, ended: 0};
-  });
-  const counts = new Map(days.map(day => [day.key, day]));
-  for (const run of ALL_RUNS) {
-    const day = counts.get(String(run.created_at || '').slice(0, 10));
-    if (!day) continue;
-    day.count += 1;
-    if (run.status === 'finished') day.finished += 1;
-    if (['finished', 'partial', 'failed', 'stopped'].includes(run.status)) day.ended += 1;
-  }
-  const total = days.reduce((sum, day) => sum + day.count, 0);
-  const max = Math.max(1, ...days.map(day => day.count));
-  const pointAt = (value, index) => [30 + index * 60, 126 - value / max * 105];
-  const line = smoothPath(days.map((day, index) => pointAt(day.count, index)));
-  const completedLine = smoothPath(days.map((day, index) => pointAt(day.finished, index)));
-  chart.innerHTML = `<p class="activity-count"><strong>${total}</strong> 轮测试 <span>按近期记录统计</span></p>
-    <svg class="activity-line" viewBox="0 0 420 134" preserveAspectRatio="none" aria-hidden="true">
-      <path class="activity-guide" d="M0 22H420M0 56H420M0 91H420M0 126H420"/>
-      <defs><linearGradient id="activityFill" x2="0" y2="1">
-        <stop offset="0" stop-color="var(--lp-tint)" stop-opacity=".36"/>
-        <stop offset="1" stop-color="var(--lp-tint)" stop-opacity=".035"/>
-      </linearGradient></defs>
-      <path class="activity-area" d="${line} L390 126 L30 126 Z"/>
-      <path class="activity-curve" d="${line}"/>
-      <path class="activity-curve activity-completed" d="${completedLine}"/>
-    </svg>
-    <ol class="activity-bars" aria-label="过去七天每天的测试次数">${days.map(day => `
-      <li aria-label="${day.label}，${day.count} 轮，完成 ${day.finished} 轮" title="${day.label} · ${day.count} 轮，完成 ${day.finished} 轮">
-        <span class="activity-track" aria-hidden="true"><i style="height:${day.count / max * 100}%"></i></span>
-        <time datetime="${day.key}">${day.label}</time>
-      </li>`).join('')}</ol>`;
-  renderHomeQuality(days);
-}
-
-function renderHomeQuality(days) {
-  const finished = days.reduce((sum, day) => sum + day.finished, 0);
-  const ended = days.reduce((sum, day) => sum + day.ended, 0);
-  const unfinished = days.reduce((sum, day) => sum + day.count - day.ended, 0);
-  const percent = ended ? Math.round(finished / ended * 100) : 0;
-  const summary = $('homeQualitySummary');
-  summary.innerHTML = `<div class="quality-value"><strong>${ended ? percent + '%' : '—'}</strong><span>${finished} / ${ended} 轮完成</span></div>
-    <svg class="quality-gauge" viewBox="0 0 160 86" aria-hidden="true">
-      <path class="quality-track" pathLength="100" d="M16 80a64 64 0 0 1 128 0"/>
-      <path class="quality-progress-arc" pathLength="100" d="M16 80a64 64 0 0 1 128 0" stroke-dasharray="${percent} 100"/>
-    </svg><progress class="quality-progress-bar" value="${percent}" max="100" aria-label="近七天测试完成率"></progress>
-    <dl class="quality-breakdown">
-      <div><dt>完整完成</dt><dd>${finished}</dd></div>
-      <div><dt>未完整完成</dt><dd>${ended - finished}</dd></div>
-      <div><dt>尚未结束</dt><dd>${unfinished}</dd></div>
-    </dl>`;
-}
-
-function renderHomeWorkspace() {
-  const run = ALL_RUNS[0];
-  const summary = $('homeWorkspaceSummary');
-  if (!run) {
-    summary.innerHTML = '<p class="muted home-empty">发起测试后，会在这里显示最近一次配置。</p>';
-    return;
-  }
-  const entries = [
-    ['目标机器', run.target_name],
-    ['后端机器', `${run.backend_total || 0} 台`],
-    ['测试协议', `${run.udp ? 'UDP' : 'TCP'} / IPv${run.ip_version || 4}`],
-    ['测试参数', `${run.streams} 线程 · ${run.duration} 秒`],
-  ];
-  summary.innerHTML = '<dl class="workspace-facts">' +
-    entries.map(([label, value]) => `<div><dt>${label}</dt><dd>${esc(value || '—')}</dd></div>`).join('') + '</dl>';
-}
+let homeDays = 1, homeRequest = 0, homeLatest = null, homeHistory = null;
+const homeLand = 'M190 10h16M225 10h21M175 15h16M200 15h46M285 15h6M380 15h1M150 20h1M165 20h16M210 20h36M335 20h1M365 20h26M425 20h1M140 25h11M170 25h16M210 25h36M330 25h1M350 25h71M430 25h11M80 30h56M145 30h6M160 30h11M185 30h6M210 30h21M290 30h26M330 30h141M60 35h1M75 35h96M180 35h11M210 35h11M245 35h6M285 35h186M485 35h1M70 40h81M175 40h6M210 40h6M280 40h11M300 40h171M75 45h1M100 45h51M175 45h6M190 45h1M265 45h1M280 45h11M300 45h176M105 50h56M170 50h21M265 50h1M285 50h1M300 50h166M475 50h1M105 55h56M170 55h26M260 55h11M280 55h186M475 55h1M105 60h71M185 60h1M195 60h1M270 60h191M105 65h76M270 65h46M325 65h11M345 65h111M100 70h71M180 70h1M270 70h16M295 70h11M325 70h11M345 70h111M465 70h6M100 75h66M260 75h11M290 75h1M300 75h1M315 75h21M350 75h86M445 75h6M100 80h61M260 80h6M290 80h1M300 80h1M310 80h26M350 80h86M450 80h1M100 85h61M265 85h21M305 85h1M325 85h116M460 85h11M105 90h46M260 90h31M300 90h1M325 90h121M460 90h1M110 95h21M150 95h1M260 95h186M105 100h21M150 100h6M250 100h66M325 100h16M350 100h96M115 105h11M155 105h1M250 105h71M330 105h26M375 105h66M115 110h11M140 110h1M155 110h1M245 110h111M375 110h21M410 110h16M120 115h16M155 115h1M170 115h1M250 115h76M335 115h16M380 115h16M415 115h11M135 120h6M245 120h101M385 120h6M420 120h11M140 125h1M245 125h91M385 125h6M420 125h11M160 130h16M250 130h96M420 130h1M430 130h1M155 135h26M255 135h91M460 135h1M155 140h36M285 140h56M425 140h1M445 140h1M150 145h41M285 145h51M425 145h1M440 145h11M465 145h1M150 150h51M285 150h46M425 150h1M440 150h6M455 150h1M480 150h1M150 155h61M290 155h36M430 155h1M455 155h1M480 155h11M150 160h66M290 160h36M435 160h6M480 160h11M510 160h1M155 165h61M295 165h36M495 165h1M155 170h56M290 170h41M345 170h1M470 170h6M485 170h1M160 175h51M290 175h41M340 175h1M460 175h16M485 175h1M165 180h46M290 180h31M340 180h1M455 180h31M170 185h36M295 185h26M335 185h6M445 185h46M170 190h31M295 190h26M335 190h1M440 190h51M170 195h26M295 195h21M440 195h51M170 200h26M295 200h16M440 200h51M170 205h21M300 205h11M440 205h6M465 205h21M170 210h16M470 210h11M170 215h16M475 215h1M520 215h1M170 220h6M475 220h1M510 220h1M170 225h11M505 225h1M170 230h11M170 235h6M175 240h6';
 
 function renderHomeNodes() {
-  const regions = new Map();
-  for (const machine of MACHINES) {
-    const region = machine.region || '未分区';
-    if (!regions.has(region)) regions.set(region, {online: 0, total: 0});
-    const count = regions.get(region);
-    count.total += 1;
-    count.online += Number(Boolean(machine.online));
+  const points = MACHINES.map(m => ({m, point: GEO.overviewPoint(m)})).filter(n => n.point);
+  const hub = points.find(n => n.m.id === homeLatest?.target_id);
+  const tested = new Set((homeLatest?.links || []).filter(l => l.status === 'done').map(l => l.machine_id));
+  let paths = '';
+  if (hub) {
+    const [x, y] = hub.point;
+    for (const {m, point: [a, b]} of points) {
+      if (!tested.has(m.id)) continue;
+      paths += `<path d="M${x} ${y} Q${(x+a)/2} ${Math.min(y,b)-Math.abs(x-a)*.29-4} ${a} ${b}"/>`;
+    }
   }
-  const items = [...regions].slice(0, 5).map(([name, count]) =>
-    `<li><span>${esc(name)}</span><progress value="${count.online}" max="${count.total}" aria-label="${esc(name)}在线"></progress><b>${count.online}/${count.total}</b></li>`);
-  $('homeNodesList').innerHTML = items.length
-    ? '<ul class="home-regions">' + items.join('') + '</ul>'
-    : '<p class="muted home-empty">添加机器后，可以按地区查看在线状态。</p>';
+  const pins = points.map(({m, point: [x, y]}) => {
+    const color = !m.online ? 'var(--light)' : m.role === 'target' ? 'var(--sky)' : 'var(--green)';
+    return `<g transform="translate(${x} ${y})" fill="${color}"><title>${esc(m.name)} · ${esc(m.region)}</title><circle r="13" opacity=".18"/><circle r="${m.role === 'target' ? 9 : 7}" stroke="var(--panel)" stroke-width="3"/></g>`;
+  }).join('');
+  $('worldMap').innerHTML = `<svg viewBox="0 0 540 250" aria-hidden="true">
+    <path d="${homeLand}" fill="none" stroke="var(--dots)" stroke-width="3.7" stroke-dasharray="0 5" stroke-linecap="round"/>
+    <g fill="none" stroke="var(--sky)" stroke-width="1.6" opacity=".65">${paths}</g>${pins}</svg>`;
+  const online = MACHINES.filter(m => m.online);
+  const targets = online.filter(m => m.role === 'target').length;
+  $('mapFoot').innerHTML = `<span><i></i>在线目标 <b>${targets}</b></span><span><i></i>在线后端 <b>${online.length-targets}</b></span><span><i></i>离线 <b>${MACHINES.length-online.length}</b></span>`;
 }
 
-/* 总览信息卡：最近测试和定时任务动态，行可点直达。 */
-function renderHome() {
-  const runsBox = $('homeRunsList');
-  if (runsBox) {
-    const runs = ALL_RUNS.slice(0, 3);
-    runsBox.innerHTML = runs.length ? runs.map(r => `
-      <button class="home-row" data-action="openRun" data-id="${r.id}">
-        <span class="badge ${r.status}">${statusText(r.status)}</span>
-        <span class="home-row-main">
-          <b>${esc(r.target_name)}</b>
-          <span class="quiet">${(r.source === 'schedule' || r.schedule_id) ? '定时' : '手动'} #${r.id} · ${esc(String(r.created_at || '').slice(5, 16))} · ${r.done_count}/${r.backend_total}</span>
-        </span>
-        <span class="home-row-chev">›</span>
-      </button>`).join('')
-      : '<p class="muted home-empty">还没有测试记录。发起测试后，结果会显示在这里。</p>';
+function renderRecent(run) {
+  const links = (run?.links || []).filter(l => l.status === 'done');
+  const metric = (v, unit) => Number.isFinite(v) ? `${v.toFixed(1)}<small>${unit}</small>` : '—';
+  for (const [key, id, unit] of [['down','avgDown','Mbps'], ['up','avgUp','Mbps'], ['rtt','avgPing','ms']]) {
+    const values = links.map(l => l[key]).filter(Number.isFinite);
+    $(id).innerHTML = metric(values.reduce((a,b) => a+b, 0) / values.length, unit);
   }
-  const schedBox = $('homeSchedList');
-  if (schedBox) {
-    const list = SCHEDULES.filter(s => s.enabled).slice(0, 3);
-    schedBox.innerHTML = list.length ? list.map(s => {
-      const expired = !!s.expired || s.last_status === 'expired';
-      const st = expired ? 'expired' : (s.last_status || '');
-      const sub = expired
-        ? '已到期'
-        : `下次 ${s.next_run_in || '—'} · 成功 ${Math.max(0, s.run_count - s.fail_count)}/${s.run_count}`;
-      return `
-      <button class="home-row" data-action="compareSchedule" data-id="${s.id}">
-        <span class="badge ${st === 'finished' ? 'done' : st}">${schedStatusText(st)}</span>
-        <span class="home-row-main">
-          <b>${esc(s.name)}</b>
-          <span class="quiet">${esc(sub)}</span>
-        </span>
-        <span class="home-row-chev">›</span>
-      </button>`;
-    }).join('')
-      : '<p class="muted home-empty">暂无启用中的定时任务，去「任务」页新建一个长期对比</p>';
+  $('recentRows').innerHTML = links.slice(0, 5).map((l, index) => `<tr data-action="openRun" data-id="${run.run_id}">
+    <td><button data-action="openRun" data-id="${run.run_id}">${esc(l.machine_name)}</button> <small>${esc(l.region)}</small></td>
+    <td>${metric(l.down, 'Mbps')}</td><td>${metric(l.up, 'Mbps')}</td><td>${metric(l.rtt, 'ms')}</td><td>${fmt(l.loss, '%')}</td>
+    <td><svg id="recentSpark${index}" viewBox="0 0 64 22" aria-label="延迟趋势"></svg></td>
+    <td title="${esc(run.created_at)}">${esc(run.created_at.slice(5,16))}　›</td></tr>`).join('') ||
+    '<tr><td colspan="7" class="empty-cell">暂无已完成的测试</td></tr>';
+  links.slice(0, 5).forEach((l,i) => drawSpark(`recentSpark${i}`, run.trend[l.machine_id]));
+}
+
+function plotThroughput() {
+  const svg = $('homeGraph'), box = $('homePlot');
+  const w = box.clientWidth, h = box.clientHeight;
+  if (!w || !homeHistory) return;
+  $('homeTip').hidden = true;
+  const {points, end, step} = homeHistory;
+  const slots = homeDays * 86400 / step;
+  const left = 42, right = w - 9, bottom = h - 26;
+  const max = Math.max(1, ...points.flatMap(p => [p.down, p.up]));
+  const scale = 10 ** Math.floor(Math.log10(max));
+  const top = Math.ceil(max/scale*2)*scale/2;
+  const x = slot => left + (right-left) * Math.min(slots,slot+.5) / slots;
+  const y = value => bottom - value / top * (bottom-12);
+  const stamp = (fraction, full=false) => {
+    // 面板返回的是服务器本地时间，使用 UTC 运算以保持坐标与分桶一致。
+    const date = new Date(Date.parse(end.replace(' ','T')+'Z') - (1-fraction)*homeDays*86400000);
+    const s = date.toISOString();
+    return full ? s.slice(5,16).replace('T',' ') : homeDays === 1 ? s.slice(11,16) : s.slice(5,10).replace('-','/');
+  };
+  let markup = '';
+  for (let i=0; i<=4; i++) {
+    const v = top*i/4, row = y(v);
+    markup += `<path d="M${left} ${row}H${right}" stroke="var(--line)" stroke-dasharray="4 4"/><text x="${left-7}" y="${row+4}" text-anchor="end">${v >= 10000 ? fmt(v/1000,'k') : fmt(v)}</text>`;
   }
+  const ticks = w < 430 ? 3 : 6;
+  for (let i=0; i<=ticks; i++) markup += `<text x="${left+(right-left)*i/ticks}" y="${h-3}" text-anchor="${i===0?'start':i===ticks?'end':'middle'}">${i===ticks?'现在':stamp(i/ticks)}</text>`;
+  for (const [key,color] of [['down','var(--sky)'],['up','var(--mint)']]) {
+    const pts = points.filter(p => Number.isFinite(p[key])).map(p => [x(p.slot),y(p[key])]);
+    if (!pts.length) continue;
+    const d = smoothPath(pts), [lastX,lastY] = pts[pts.length-1];
+    if (d) markup += `<defs><linearGradient id="home-${key}" x2="0" y2="1"><stop stop-color="${color}" stop-opacity=".20"/><stop offset="1" stop-color="${color}" stop-opacity=".01"/></linearGradient></defs>
+      <path d="${d} L${lastX} ${bottom} H${pts[0][0]} Z" fill="url(#home-${key})"/><path d="${d}" fill="none" stroke="${color}" stroke-width="2.5"/>`;
+    markup += `<circle cx="${lastX}" cy="${lastY}" r="4.5" stroke="var(--panel)" stroke-width="2" fill="${color}"/>`;
+  }
+  if (!points.length) markup += `<text x="${w/2}" y="${h/2}" text-anchor="middle">此时段暂无测速数据</text>`;
+  svg.innerHTML = markup;
+  let index = points.length - 1;
+  function show(i) {
+    if (!points.length) return;
+    index = Math.min(points.length-1,Math.max(0,i));
+    const p = points[index], tip = $('homeTip');
+    tip.textContent = `${stamp(p.slot/slots,true)} 起 · 下载 ${fmt(p.down)} / 上传 ${fmt(p.up)} Mbps`;
+    tip.hidden = false;
+    tip.style.left = Math.max(0,Math.min(w-tip.offsetWidth,x(p.slot)-tip.offsetWidth/2))+'px';
+  }
+  box.onpointermove = e => {
+    if (!points.length) return;
+    const px = e.clientX - box.getBoundingClientRect().left;
+    show(points.reduce((best,p,i) => Math.abs(x(p.slot)-px) < Math.abs(x(points[best].slot)-px) ? i : best,0));
+  };
+  box.onkeydown = e => {
+    if (['ArrowLeft','ArrowRight'].includes(e.key)) { e.preventDefault(); show(index+(e.key==='ArrowLeft'?-1:1)); }
+  };
+  box.onpointerleave = box.onblur = () => { $('homeTip').hidden = true; };
+}
+new ResizeObserver(plotThroughput).observe($('homePlot'));
+
+async function loadOverview(days = homeDays) {
+  const request = ++homeRequest;
+  try {
+    const {latest, history} = await api(`/api/overview?days=${days}`);
+    if (request !== homeRequest) return;
+    homeDays = days;
+    homeLatest = latest;
+    homeHistory = history;
+    $('homePeriods').querySelectorAll('button').forEach(btn => btn.setAttribute('aria-pressed', String(+btn.dataset.days === days)));
+    $('updated').textContent = '更新于 ' + history.end.slice(11);
+    renderRecent(latest);
+    renderHomeNodes();
+    plotThroughput();
+  } catch (e) {
+    if (request === homeRequest) errorToast('总览加载失败：' + e.message);
+  }
+}
+
+function renderSideRun() {
+  const run = ALL_RUNS.find(r => ['running','pending'].includes(r.status));
+  $('sideRunTask').classList.toggle('hidden', !run);
+  if (!run) return;
+  const count = run.done_count + run.fail_count;
+  $('sideRunTask').dataset.id = run.id;
+  $('sideRunTitle').textContent = run.schedule_name || run.target_name;
+  $('sideRunProgress').textContent = `${count} / ${run.backend_total}`;
+  $('sideRunMeter').style.width = `${100*count / (run.backend_total || 1)}%`;
+  $('sideRunEta').textContent = `测试 #${run.id}`;
 }
 
 function toggleSchedCard(id) {
@@ -2450,7 +2430,7 @@ function comparisonRows(d) {
   const headers = [
     '轮次', '开始时间', '结束时间', '轮次状态', '目标机', '后端机器', '地区', '带宽',
     '上行 Mbit/s', '下行 Mbit/s', '丢包 %', 'RTT ms', '抖动 ms', '重传',
-    'UDP 丢包 %', '评价', '错误',
+    'UDP 丢包 %', '评价', '说明', '错误',
   ];
   const clean = v => String(v ?? '').replace(/[\t\r\n]+/g, ' ');
   const value = v => v === null || v === undefined ? '' : v;
@@ -2468,7 +2448,7 @@ function comparisonRows(d) {
         r.run_id, r.created_at, r.finished_at, r.status, d.schedule.target_name,
         x.name, x.region, x.bandwidth, value(pt.up), value(pt.down), value(pt.loss),
         value(pt.rtt), value(pt.mdev), value(pt.retr), value(pt.udp_loss),
-        pt.rating ? ratingText(pt.rating) : '', pt.error,
+        pt.rating ? ratingText(pt.rating) : '', pt.rating_summary, pt.error,
       ].map(clean));
     });
   });
@@ -2814,24 +2794,15 @@ function drawTrendChart(d) {
 
 
 
-/* ---------------- 手机端 App 底部导航（标签页切换） ---------------- */
+/* ---------------- 工作台导航 ---------------- */
 
 const APP_TABS = ['home', 'geo', 'machines', 'run', 'tasks', 'records'];
-
-function moveNavInd() {
-  const nav = $('appNav');
-  const ind = nav && nav.querySelector('.nav-ind');
-  const btn = nav && nav.querySelector('button.active');
-  if (!ind || !btn) return;
-  ind.style.width = btn.offsetWidth + 'px';
-  ind.style.transform = `translateX(${btn.offsetLeft}px)`;
-}
-window.addEventListener('resize', moveNavInd);
-document.addEventListener('linkpilot:appearance', moveNavInd);
 
 function setAppTab(tab) {
   if (!APP_TABS.includes(tab)) return;
   buzz(6);
+  document.body.classList.remove('nav-open');
+  $('menu')?.setAttribute('aria-expanded', 'false');
   document.body.dataset.appTab = tab;
   document.querySelectorAll('#appNav button').forEach(btn => {
     const on = btn.dataset.tab === tab;
@@ -2842,16 +2813,11 @@ function setAppTab(tab) {
       $('dashboardContext').textContent = label.textContent.trim();
     } else btn.removeAttribute('aria-current');
   });
-  moveNavInd();
-  // 重新触发新页面卡片的淡入动画
-  const mainEl = document.querySelector('main');
-  mainEl.classList.remove('tab-anim');
-  void mainEl.offsetWidth;
-  mainEl.classList.add('tab-anim');
   // 切换标签页时收起打开中的详情整页
   if (!$('runDetail').classList.contains('hidden')) closeRunDetail();
   if (!$('schedDetail').classList.contains('hidden')) closeSchedDetail();
   if (typeof GEO !== 'undefined') GEO.onTab(tab === 'geo');
+  if (tab === 'home' && LAST_RUNS_SIG) loadOverview();
   window.scrollTo(0, 0);
 }
 
@@ -2890,6 +2856,8 @@ function closeRunDetail() {
 /* ---------------- 事件委托（所有按钮统一走这里，弹窗取消/关闭稳定可用） ---------------- */
 
 const ACTIONS = {
+  menu: () => { document.body.classList.add('nav-open'); $('menu')?.setAttribute('aria-expanded', 'true'); },
+  closemenu: () => { document.body.classList.remove('nav-open'); $('menu')?.setAttribute('aria-expanded', 'false'); },
   openMachineForm: () => openMachineForm(),
   closeModal,
   saveMachine,
@@ -2910,6 +2878,13 @@ const ACTIONS = {
   invertBackends: () => setBackendSelection(true),
   selectAllSchedBackends: () => setSchedBackendSelection(false),
   invertSchedBackends: () => setSchedBackendSelection(true),
+  homePeriod: d => loadOverview(Number(d.days)),
+  allRecords: () => { setRunsFilter('all'); setAppTab('records'); },
+  refreshDashboard: async () => {
+    try {
+      await Promise.all([loadMachines(), loadRuns(document.body.dataset.appTab === 'home'), loadSchedules()]);
+    } catch (e) { errorToast(e.message); }
+  },
   loadRuns: () => loadRuns(),
   setRunsFilter: (d) => setRunsFilter(d.filter),
   openRun: (d) => openRun(d.id),
@@ -2978,6 +2953,7 @@ $('schedModal').addEventListener('click', e => {
 });
 document.addEventListener('keydown', e => {
   if (e.key !== 'Escape') return;
+  if (document.body.classList.contains('nav-open')) { ACTIONS.closemenu(); return; }
   if (!$('schedModal').classList.contains('hidden')) closeSchedModal();
   else if (!$('modal').classList.contains('hidden')) closeModal();
   else if (!$('runDetail').classList.contains('hidden')) closeRunDetail();
@@ -2991,6 +2967,12 @@ $('agentPanelUrl').addEventListener('input', () => {
 $('mRole').addEventListener('change', updateRoleHint);
 
 $('targetSelect').addEventListener('change', updateIpv6Ui);
+$('backendList').addEventListener('keydown', e => {
+  if (e.key === 'Enter' && !e.repeat && e.target.type === 'checkbox') {
+    e.preventDefault();
+    e.target.click();
+  }
+});
 $('backendList').addEventListener('change', () => {
   updateBackendSelection();
   updateIpv6Ui();
@@ -3080,6 +3062,7 @@ async function init() {
     syncUdpControls('sUdp', 'sUdpBw');
     const me = await api('/api/me');
     $('meUser').textContent = me.user || '';
+    $('avatar').textContent = (me.user || 'A').slice(0,1).toUpperCase();
     await loadMachines();
     await loadRuns();
     await loadSchedules();

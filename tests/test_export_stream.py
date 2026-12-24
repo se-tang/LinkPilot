@@ -24,7 +24,7 @@ METRICS_OK = json.dumps({'up_mbits': 500.0, 'down_mbits': 450.0, 'loss_pct': 0.0
                          'throughput_baseline_mbps': 500.0,
                          'rating_code': 'S', 'rating_label': '优秀'})
 METRICS_BAD = json.dumps({'up_mbits': 20.0, 'down_mbits': 18.0, 'loss_pct': 3.5,
-                          'rtt_avg': 120.0, 'mdev_ms': 12.0, 'retr_total': 40,
+                          'rtt_avg': 120.0, 'mdev_ms': 12.0, 'retr_total': 40, 'transfer_total_mb': 45,
                           'throughput_baseline_mbps': 500.0,
                           'rating_code': 'C', 'rating_label': '较差'})
 
@@ -62,6 +62,7 @@ class ExportTest(unittest.TestCase):
         self.assertIn('上行Mbit/s', rows[0])
         self.assertEqual(len(rows), 1 + 2)      # 表头 + 两台机器
         self.assertIn('b-0', text)
+        self.assertIn('重传偏高', text)
 
         json_resp = self.client.get(f'/api/runs/{rid}/export.json')
         self.assertEqual(json_resp.status_code, 200)
@@ -70,6 +71,7 @@ class ExportTest(unittest.TestCase):
         self.assertEqual(len(payload['items']), 2)
         self.assertIn('summary', payload)
         self.assertEqual(payload['items'][0]['metrics']['loss_pct'], 3.5)
+        self.assertIn('重传偏高', payload['items'][0]['metrics']['rating_summary'])
 
     def test_csv_escapes_formula_cells(self):
         rid = make_run()
@@ -91,6 +93,7 @@ class ExportTest(unittest.TestCase):
         text = resp.get_data(as_text=True)
         self.assertIn('轮次', text.splitlines()[0])
         self.assertIn('b-0', text)
+        self.assertIn('重传偏高', text)
 
     def test_export_missing_run_is_404(self):
         self.assertEqual(self.client.get('/api/runs/999999/export.csv').status_code, 404)

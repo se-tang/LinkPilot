@@ -24,7 +24,7 @@ from . import db, job_types, quality, runner, scheduler
 
 # 版本号：这是唯一权威（面板页面、部署横幅、install.sh 都从/沿用它取）。
 # 还在测试阶段，因此用 0.x 版本号。
-APP_VERSION = '0.11.0'
+APP_VERSION = '0.12.0'
 
 app = Flask(__name__)
 app.json.ensure_ascii = False
@@ -942,6 +942,14 @@ def api_run_create():
     return jsonify({'run_id': run_id})
 
 
+@app.get('/api/overview')
+def api_overview():
+    days = request.args.get('days', default=1, type=int)
+    if days not in (1, 7, 30):
+        return jsonify({'error': '时间范围应为 1、7 或 30 天'}), 400
+    return jsonify({'latest': db.watch_test_links(), 'history': db.throughput_history(days)})
+
+
 @app.get('/api/runs')
 def api_runs():
     runs = db.get_runs()
@@ -1438,7 +1446,8 @@ def api_schedule_export_csv(sid):
                 rnd['run_id'], rnd['created_at'], rnd.get('finished_at') or '', name,
                 point.get('status'), point.get('up'), point.get('down'), point.get('loss'),
                 point.get('rtt'), point.get('mdev'), point.get('retr'),
-                point.get('rating'), point.get('error') or '', data['comparison_mode'],
+                point.get('rating'), point.get('error') or point.get('rating_summary') or '',
+                data['comparison_mode'],
             ])
     return _csv_response(rows, f'linkpilot-schedule-{sid}.csv')
 
