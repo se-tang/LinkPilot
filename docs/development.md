@@ -6,7 +6,8 @@
 app/
   app.py              面板 Web 服务：登录、机器管理、Agent API、任务接口、定时任务接口
   db.py               SQLite 数据层：机器、任务队列、测试记录、定时任务、长期对比数据
-  runner.py           测试编排：环境准备 → iperf3 串行 → ping 并行 → 报告
+  runner.py           单轮事件调度、Agent 派发、端口生命周期和结果结算
+  pipeline.py         时间预测、窗口准入、离线事件推演与计划选择
   scheduler.py        定时任务调度：排期 / 触发 / 冲突处理 / 重启恢复 / 跨轮对比报告
   agent_jobs.py       下发给 Agent 执行的脚本（装 iperf3、起 server、地址探测）
   agent/              节点机接入 / 卸载脚本（install.sh 由面板下发给节点）
@@ -21,7 +22,10 @@ docker-compose.yml    面板（+ 可选 caddy profile）
 ## 跑测试
 
 ```bash
-python tests/test_sample.py     # 直接运行全部用例
+python tests/test_sample.py     # 基础回归
+python tests/test_pipeline.py   # 调度、迁移、任务互斥、失败和中止、分段合并
+python tools/simulate_pipeline.py --nodes 10 --detail  # 不下发任务
+node --check app/static/app.js
 python tests/test_bottleneck_rating.py  # 瓶颈评分、历史详情/导出/对比
 python tests/test_job_upgrade.py        # 旧 jobs 表升级兼容
 python tests/test_data_retention.py     # 历史保留策略 / 任务取消 / 批量计数 / 忙碌心跳
@@ -30,7 +34,7 @@ python tests/test_agent_update.py       # 面板推送 Agent 更新（脚本摘�
 python tests/test_export_stream.py     # CSV / JSON 导出 / SSE
 ```
 
-纯标准库，不需要装依赖；涉及 shell 的用例（`SCRIPT_REPORT_IPS` 地址提取）只在 POSIX（Linux / macOS / 容器）下执行，Windows 上自动跳过。
+按 `requirements.txt` 安装依赖。各测试文件使用独立的临时数据目录，应按 CI 的方式分别启动进程。Windows 需将 Git 的 `bin` 加入 PATH 提供 `sh`，完整 POSIX 用例在 Linux/WSL 运行。详见 [调度设计](pipeline-design.md)。
 
 ## 在 WSL 里开发 / 验证（推荐）
 

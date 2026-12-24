@@ -209,4 +209,5 @@ if __name__ == '__main__':
     try:
         unittest.main(verbosity=2)
     finally:
+        db.get_db().close()  # Windows 不能移除仍打开的临时 SQLite 文件
         _data.cleanup()

@@ -101,6 +101,8 @@ CREATE TABLE IF NOT EXISTS runs (
     udp INTEGER NOT NULL DEFAULT 0,
     udp_bandwidth TEXT NOT NULL DEFAULT '100M',
     ping_count INTEGER NOT NULL DEFAULT 200,
+    pipeline_mode TEXT NOT NULL DEFAULT 'legacy',
+    ping_cap INTEGER NOT NULL DEFAULT 12,
     source TEXT NOT NULL DEFAULT 'manual',
     schedule_id INTEGER,
     served_ports TEXT NOT NULL DEFAULT '',
@@ -131,6 +133,7 @@ CREATE TABLE IF NOT EXISTS run_items (
 CREATE TABLE IF NOT EXISTS jobs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     machine_id INTEGER NOT NULL,
+    run_id INTEGER,
     kind TEXT NOT NULL DEFAULT '',
     params TEXT NOT NULL DEFAULT '{}',
     timeout INTEGER NOT NULL DEFAULT 120,
@@ -173,6 +176,8 @@ CREATE TABLE IF NOT EXISTS schedules (
     udp INTEGER NOT NULL DEFAULT 0,
     udp_bandwidth TEXT NOT NULL DEFAULT '100M',
     ping_count INTEGER NOT NULL DEFAULT 200,
+    pipeline_mode TEXT NOT NULL DEFAULT 'legacy',
+    ping_cap INTEGER NOT NULL DEFAULT 12,
     ports TEXT NOT NULL DEFAULT '{}',
     interval_seconds INTEGER NOT NULL DEFAULT 3600,
     lifetime_seconds INTEGER NOT NULL DEFAULT 0,
@@ -277,6 +282,13 @@ def init_db():
         db.execute('DROP INDEX IF EXISTS idx_watch_machine_ts')
         db.execute('DROP INDEX IF EXISTS idx_watch_task_ts')
     db.executescript(SCHEMA)
+    # 旧轮次与已有定时任务沿用原来的采样方式，不自动混入新模式。
+    for table in ('runs', 'schedules'):
+        existing = {r['name'] for r in db.execute(f'PRAGMA table_info({table})')}
+        for key, ddl in (('pipeline_mode', "TEXT NOT NULL DEFAULT 'legacy'"),
+                         ('ping_cap', 'INTEGER NOT NULL DEFAULT 12')):
+            if key not in existing:
+                db.execute(f'ALTER TABLE {table} ADD COLUMN {key} {ddl}')
     # 旧库补列/补表
     cols_items = [r['name'] for r in db.execute('PRAGMA table_info(run_items)').fetchall()]
     if cols_items and 'phase' not in cols_items:
@@ -355,6 +367,9 @@ def init_db():
     if cols_s and 'archived_at' not in cols_s:
         db.execute('ALTER TABLE schedules ADD COLUMN archived_at TEXT')
     cols_jobs = [r['name'] for r in db.execute('PRAGMA table_info(jobs)').fetchall()]
+    if 'run_id' not in cols_jobs:
+        db.execute('ALTER TABLE jobs ADD COLUMN run_id INTEGER')
+    db.execute('CREATE INDEX IF NOT EXISTS idx_jobs_run ON jobs(run_id,status)')
     if cols_jobs and 'kind' not in cols_jobs:
         db.execute("ALTER TABLE jobs ADD COLUMN kind TEXT NOT NULL DEFAULT ''")
     if cols_jobs and 'params' not in cols_jobs:
@@ -444,6 +459,9 @@ def mark_stale_runs():
     db.execute(
         "UPDATE runs SET status='failed', error='面板服务重启导致测试中断', "
         "finished_at=datetime('now','localtime') WHERE status IN ('running','pending')")
+    db.execute("UPDATE run_items SET status='failed', error='面板服务重启导致测试中断' "
+               "WHERE status IN ('pending','running') AND run_id IN "
+               "(SELECT id FROM runs WHERE status='failed')")
     # 重启后没有任何测试应在运行，滞留的 agent 任务一并作废
     db.execute(
         "UPDATE jobs SET status='failed', exit_code=-1, output = output || ?, "
@@ -479,8 +497,9 @@ def runs_with_orphan_ports():
     """
     rows = get_db().execute(
         "SELECT id, target_id, target_name, served_ports FROM runs "
-        "WHERE served_ports != '' AND status='failed' "
-        "AND error LIKE '%面板服务重启%' ORDER BY id DESC LIMIT 20").fetchall()
+        "WHERE served_ports != '' AND status NOT IN ('running','pending') "
+        "AND (error LIKE '%面板服务重启%' OR error LIKE '%目标端口待回收%') "
+        "ORDER BY id DESC LIMIT 20").fetchall()
     return [dict(r) for r in rows]
 
 
@@ -1074,15 +1093,16 @@ def create_run(target, backend_ids, ip_version=4, target_host='', source='manual
     ports = params.get('ports') or {}
     cur = db.execute(
         'INSERT INTO runs (target_id, target_name, target_host, target_region, target_bandwidth, '
-        'ip_version, streams, duration, port, udp, udp_bandwidth, ping_count, source, schedule_id) '
-        'VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+        'ip_version, streams, duration, port, udp, udp_bandwidth, ping_count, source, schedule_id, pipeline_mode, ping_cap) '
+        'VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
         (target['id'], target['name'],
          target_host or (target['agent_ip'] or 'IP待agent上报'),
          target['region'], target['bandwidth'], ip_version,
          int(params.get('streams') or 1), int(params.get('duration') or 10),
          default_port, 1 if params.get('udp') else 0,
          str(params.get('udp_bandwidth') or '100M'), int(params.get('ping_count') or 200),
-         str(source or 'manual')[:32], schedule_id))
+         str(source or 'manual')[:32], schedule_id, params.get('pipeline_mode', 'legacy'),
+         int(params.get('ping_cap', 12))))
     run_id = cur.lastrowid
     for bid in backend_ids:
         m = get_machine(bid)
@@ -1101,13 +1121,31 @@ def get_run(rid):
     return dict(r) if r else None
 
 
+def recent_lane_seconds(run):
+    """Only comparable successful measurements, never include a server restart."""
+    rows = get_db().execute(
+        "SELECT ri.metrics FROM runs r JOIN run_items ri ON r.id=ri.run_id "
+        "WHERE r.target_id=? AND r.ip_version=? AND r.duration=? AND r.streams=? "
+        "AND r.udp=? AND r.udp_bandwidth=? AND ri.status='done' AND r.id<? "
+        "ORDER BY r.id DESC, ri.id DESC LIMIT 24",
+        tuple(run[k] for k in ('target_id', 'ip_version', 'duration', 'streams', 'udp',
+                               'udp_bandwidth', 'id')))
+    samples = []
+    for row in rows:
+        mt = _load_json(row['metrics'], {})
+        value = mt.get('lane_seconds')
+        if isinstance(value, (int, float)) and 0 < value < 900 and not mt.get('lane_renewed'):
+            samples.append(value)
+    return samples[::-1]
+
+
 def get_runs(limit=50):
     # 列表接口只返回摘要。历史日志/报告可能有上百 KB，逐条塞进列表会让每次
     # 自动刷新传输数 MB 数据，完整内容应由 /api/runs/<id> 按需读取。
     rows = get_db().execute(
         'SELECT id, target_id, target_name, target_host, target_region, target_bandwidth, '
         'ip_version, streams, duration, port, udp, udp_bandwidth, ping_count, '
-        'source, schedule_id, status, created_at, finished_at, error '
+        'source, schedule_id, pipeline_mode, ping_cap, status, created_at, finished_at, error '
         'FROM runs ORDER BY id DESC LIMIT ?', (limit,)).fetchall()
     return [dict(r) for r in rows]
 
@@ -1270,7 +1308,7 @@ def _alloc_job_id(db):
     return max(int(time.time() * 1000), cur_max + 1)
 
 
-def create_job(machine_id, kind, params, timeout):
+def create_job(machine_id, kind, params, timeout, *, run_id=None):
     """Queue a structured job after validating its type and parameters."""
     clean = job_types.normalize(kind, params)
     params_json = json.dumps(clean, ensure_ascii=False, sort_keys=True)
@@ -1278,8 +1316,8 @@ def create_job(machine_id, kind, params, timeout):
     # 升级旧库时 cmd TEXT NOT NULL 仍然存在；它不再用于执行，但插入必须满足旧约束。
     legacy_cmd = any(row['name'] == 'cmd'
                      for row in db.execute('PRAGMA table_info(jobs)'))
-    columns = 'id, machine_id, kind, params, timeout'
-    placeholders = '?,?,?,?,?'
+    columns = 'id, machine_id, kind, params, timeout, run_id'
+    placeholders = '?,?,?,?,?,?'
     if legacy_cmd:
         columns += ', cmd'
         placeholders += ',?'
@@ -1287,7 +1325,7 @@ def create_job(machine_id, kind, params, timeout):
         for _ in range(20):
             jid = _alloc_job_id(db)
             try:
-                values = (jid, machine_id, kind, params_json, int(timeout))
+                values = (jid, machine_id, kind, params_json, int(timeout), run_id)
                 if legacy_cmd:
                     values += ('',)
                 db.execute(f'INSERT INTO jobs ({columns}) VALUES ({placeholders})', values)
@@ -1317,10 +1355,20 @@ def next_queued_job(machine_id):
         (machine_id,)).fetchone()
     if not r:
         return None
-    db.execute("UPDATE jobs SET status='running', started_at=datetime('now','localtime') WHERE id=?",
-               (r['id'],))
+    # 撤回已过期的前置 Ping 与领取可能同时发生，只允许一方赢。
+    cur = db.execute("UPDATE jobs SET status='running', started_at=datetime('now','localtime') "
+                     "WHERE id=? AND status='queued'", (r['id'],))
     db.commit()
-    return get_job(r['id'])
+    return get_job(r['id']) if cur.rowcount else None
+
+
+def withdraw_queued_job(jid, reason):
+    db = get_db()
+    cur = db.execute("UPDATE jobs SET status='failed', exit_code=-1, output=?, "
+                     "finished_at=datetime('now','localtime') WHERE id=? AND status='queued'",
+                     (reason, jid))
+    db.commit()
+    return bool(cur.rowcount)
 
 
 def _as_job_ids(job_ids):
@@ -1334,12 +1382,9 @@ def _as_job_ids(job_ids):
 
 
 def running_job_ids_of_run(rid):
-    """某轮测试涉及的所有仍在执行的任务（目标机 + 各后端机）。"""
-    rows = get_db().execute(
-        "SELECT id FROM jobs WHERE status='running' AND machine_id IN ("
-        "  SELECT machine_id FROM run_items WHERE run_id=? AND machine_id IS NOT NULL"
-        "  UNION SELECT target_id FROM runs WHERE id=?)", (rid, rid)).fetchall()
-    return [row['id'] for row in rows]
+    """只取消本轮任务，不误伤同机器上的更新、探测或收尾任务。"""
+    return [row['id'] for row in get_db().execute(
+        "SELECT id FROM jobs WHERE run_id=? AND status IN ('queued','running')", (rid,))]
 
 
 def request_job_cancel(job_ids):
@@ -1391,7 +1436,7 @@ def append_job_output(jid, text):
 def finish_job(jid, exit_code):
     db = get_db()
     db.execute(
-        "UPDATE jobs SET status=?, exit_code=?, finished_at=datetime('now','localtime') WHERE id=?",
+        "UPDATE jobs SET status=?, exit_code=?, finished_at=datetime('now','localtime') WHERE id=? AND status='running'",
         ('finished' if exit_code == 0 else 'failed', exit_code, jid))
     db.commit()
 
@@ -1400,7 +1445,7 @@ def fail_job(jid, reason):
     db = get_db()
     db.execute(
         "UPDATE jobs SET status='failed', exit_code=-1, output = output || ?, "
-        "finished_at=datetime('now','localtime') WHERE id=?",
+        "finished_at=datetime('now','localtime') WHERE id=? AND status IN ('queued','running')",
         (f'\n[面板] {reason}\n', jid))
     db.commit()
 
@@ -1421,7 +1466,7 @@ def cancel_queued_jobs(machine_ids):
 
 # 定时任务的字段白名单：改这里就等于改写入面，避免任意列被前端操纵
 _SCHED_COLS = {'name', 'enabled', 'target_id', 'backend_ids', 'ip_version', 'streams',
-               'duration', 'port', 'udp', 'udp_bandwidth', 'ping_count', 'ports',
+               'duration', 'port', 'udp', 'udp_bandwidth', 'ping_count', 'ports', 'pipeline_mode', 'ping_cap',
                'interval_seconds', 'lifetime_seconds', 'ends_at', 'on_busy',
                'last_run_at', 'last_run_id', 'last_status',
                'next_run_at', 'run_count', 'fail_count', 'skip_count', 'last_error'}

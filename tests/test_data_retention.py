@@ -142,18 +142,21 @@ class CancelTest(unittest.TestCase):
     def test_stop_endpoint_cancels_running_job(self):
         # 快照字段取自传入的机器字典，这里不关心角色，只要有一条 run 挂在目标机上
         rid = db.create_run(self.machine, [self.machine['id']], 4, target_host='1.2.3.4')
-        jid = db.create_job(self.machine['id'], 'ping', {'host': '1.2.3.4', 'count': 5}, 60)
+        jid = db.create_job(self.machine['id'], 'ping', {'host': '1.2.3.4', 'count': 5}, 60, run_id=rid)
         db.next_queued_job(self.machine['id'])
+        unrelated = db.create_job(self.machine['id'], 'report_ips', {}, 30)
         with patch.object(app_mod.runner, 'stop_run', return_value=True), \
                 patch.object(app_mod, '_session_user', return_value='tester'):
             resp = self.client.post(f'/api/runs/{rid}/stop')
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(resp.get_json()['cancelled_jobs'], 1)
         self.assertTrue(db.job_cancel_requested(jid))
+        self.assertEqual(db.get_job(unrelated)['status'], 'queued')
 
 
 if __name__ == '__main__':
     try:
         unittest.main(verbosity=2)
     finally:
+        db.get_db().close()  # Windows 不能移除仍打开的临时 SQLite 文件
         _data.cleanup()

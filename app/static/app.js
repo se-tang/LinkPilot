@@ -892,12 +892,41 @@ function runPort(m) {
   return (v === undefined || v === null || v === '') ? ($('cfgPort').value || '5201') : v;
 }
 
+const PIPE_MODES = {whole: '均衡', split: '智能快速', precise: '精准隔离', legacy: '原流程', post: '测速后 Ping'};
+const PIPE_HINTS = {
+  whole: '优先利用等待时间完成整段 Ping，保留下一台接棒。',
+  split: '有明显收益时拆为两段，包数不变。可能与其他机器测速重叠。',
+  precise: '本轮全部测速结束后再 Ping，耗时较长。',
+  legacy: '按列表顺序测速，每台完成后再 Ping，不限制并发。',
+};
+function syncPipeline(prefix) {
+  const mode = $(prefix + 'PipeMode').value;
+  $(prefix + 'PipeHint').textContent = PIPE_HINTS[mode];
+  $(prefix + 'PipeCap').disabled = mode === 'legacy';
+}
+for (const prefix of ['cfg', 's']) {
+  $(prefix + 'PipeMode').addEventListener('change', () => syncPipeline(prefix));
+  syncPipeline(prefix);
+}
+function pipeTime(seconds) {
+  return seconds >= 60 ? `${Math.floor(seconds / 60)} 分 ${seconds % 60} 秒` : `${seconds} 秒`;
+}
+function renderPipeline(p) {
+  const el = $('pipelineStatus');
+  el.hidden = !p;
+  if (!p) { el.textContent = ''; return; }
+  const values = [`执行：${PIPE_MODES[p.strategy]}`, `测速：${p.current || '—'}`,
+    `接棒：${p.next || '—'}`, `Ping：${p.pings}/${p.cap} 台`, `预计剩余 ${pipeTime(p.remaining)}`];
+  if (p.estimate < p.baseline) values.push(`计划节省约 ${pipeTime(p.baseline - p.estimate)}`);
+  el.innerHTML = values.map(v => `<span>${esc(v)}</span>`).join('');
+}
+
 function renderRunForm() {
   // 正在「发起测试」区域里输入时不要重建 DOM：每 8 秒一次的机器列表刷新
   // 会把节点换掉，导致光标丢失、输入被打断（值本身存在 RUN_PORTS 里不会丢）
   const ae = document.activeElement;
   if (ae && ae.classList && (ae.classList.contains('item-port')
-      || ['cfgStreams', 'cfgDuration', 'cfgPort', 'cfgPing', 'cfgUdpBw'].includes(ae.id))) {
+      || ['cfgStreams', 'cfgDuration', 'cfgPort', 'cfgPing', 'cfgUdpBw', 'cfgPipeMode', 'cfgPipeCap'].includes(ae.id))) {
     return;
   }
   const targets = MACHINES.filter(m => m.role === 'target');
@@ -1016,7 +1045,7 @@ function updateIpv6Ui() {
   $('ipv6Hint').textContent = hints.join(' · ');
 }
 
-function startRun(anchor) {
+async function startRun(anchor) {
   const target_id = parseInt($('targetSelect').value, 10);
   const backend_ids = [...document.querySelectorAll('#backendList input[type=checkbox]:checked')].map(x => parseInt(x.value, 10));
   const ip_version = $('useIpv6').disabled ? 4 : ($('useIpv6').checked ? 6 : 4);
@@ -1034,6 +1063,9 @@ function startRun(anchor) {
   const streams = readNum('cfgStreams', 1, 32, '线程数');
   const duration = readNum('cfgDuration', 1, 300, '单向时长（秒）');
   const port = readNum('cfgPort', 1, 65535, 'iperf3 端口');
+  const pipeline_mode = $('cfgPipeMode').value;
+  const ping_cap = pipeline_mode === 'legacy' ? 12 : readNum('cfgPipeCap', 1, 64, 'Ping 并发上限');
+  if (ping_cap === null) return;
   const ping_count = readNum('cfgPing', 1, 2000, 'ping 次数');
   if (streams === null || duration === null || port === null || ping_count === null) return;
   const udp = $('cfgUdp').checked;
@@ -1059,7 +1091,14 @@ function startRun(anchor) {
   // 把实际要用的目标地址与端口写进确认框，地址取错能立刻看出来
   const tgt = MACHINES.find(m => String(m.id) === String(target_id)) || {};
   const tgtAddr = testAddr(tgt, ip_version) || '地址未探测';
-  const message = `目标 ${tgt.region || tgt.name || target_id} · ${tgtAddr}:${port} · 后端 ${backend_ids.length} 台`;
+  const payload = {target_id, backend_ids, ip_version, streams, duration, port,
+    udp, udp_bandwidth, ping_count, ports, pipeline_mode, ping_cap};
+  let plan;
+  try {
+    plan = await api('/api/runs/estimate', {method: 'POST', body: JSON.stringify(payload)});
+  } catch (e) { return errorToast('无法预估：' + e.message); }
+  const message = `目标 ${tgt.region || tgt.name || target_id} · ${tgtAddr}:${port} · 后端 ${backend_ids.length} 台 · ${PIPE_MODES[pipeline_mode]}`
+    + ` · 预计测试 ${pipeTime(plan.estimate)}（原流程约 ${pipeTime(plan.baseline)}，不含环境准备）`;
   showPopconfirm(anchor, {
     title: `开始 ${proto} 线路测试？`,
     message,
@@ -1067,10 +1106,7 @@ function startRun(anchor) {
     busyText: '启动中…',
     errorPrefix: '启动失败',
     onConfirm: async () => {
-      const r = await api('/api/runs', {method: 'POST', body: JSON.stringify({
-        target_id, backend_ids, ip_version, streams, duration, port,
-        udp, udp_bandwidth, ping_count, ports,
-      })});
+      const r = await api('/api/runs', {method: 'POST', body: JSON.stringify(payload)});
       await loadRuns();
       openRun(r.run_id);
       toast('测试已启动');
@@ -1250,6 +1286,7 @@ function openRun(id) {
   $('runDetail').classList.remove('hidden');
   $('runDetail').scrollIntoView({behavior: 'smooth'});
   $('runDetailTitle').textContent = `测试 #${CURRENT_RUN}`;
+  renderPipeline(null);
   $('runDetailMeta').textContent = '正在加载测试记录…';
   $('logPre').textContent = '';
   $('eventStream').innerHTML = '';
@@ -1284,13 +1321,14 @@ async function pollRun() {
     return null;
   }
   const run = d.run;
+  renderPipeline(d.pipeline);
   $('runDetailTitle').innerHTML = `测试 #${run.id} <span class="badge ${run.status}">${statusText(run.status)}</span>`;
   $('runDetailMeta').textContent =
     `目标: ${run.target_name} (${run.target_host}) · 协议: ${run.ip_version === 6 ? 'IPv6' : 'IPv4'}`
     + ` · ${run.udp ? `UDP -b ${run.udp_bandwidth}/流` : 'TCP'} ${run.streams} 线程`
     + ` · 上/下行各 ${run.duration} 秒 · 端口 ${run.port}`
     + ((d.items || []).some(it => it.port && it.port !== run.port) ? '（部分机器连接端口不同，见下表）' : '')
-    + ` · ping ${run.ping_count} 次`
+    + ` · ping ${run.ping_count} 次 · ${PIPE_MODES[run.pipeline_mode]}`
     + ((run.source === 'schedule' || run.schedule_id) ? ` · 来源: 定时任务 #${run.schedule_id || '?'}` : ' · 来源: 手动')
     + ` · 开始: ${run.created_at}`
     + (run.finished_at ? ` · 结束: ${run.finished_at}` : '');
@@ -1336,14 +1374,16 @@ function renderRunDetail(d) {
     const name = `后端机器${i + 1}：${esc(it.machine_name)}${port}`;
     if (it.status === 'done' && it.metrics_obj) {
       const mt = it.metrics_obj;
+      const parts = mt.ping_segments || [];
+      const splitInfo = parts.length > 1 ? `<div class="muted">Ping ${parts.map(p => Number(p.pkts_transmitted)).join(' + ')} 包</div>` : '';
       const last = udp
         ? `${fmt(mt.up_udp_loss_pct, '%')} / ${fmt(mt.down_udp_loss_pct, '%')}`
         : (mt.retr_total ?? '—');
       return `<tr>
-        <td>${name}</td><td>${region}</td><td>${bw}</td>
+        <td>${name}${splitInfo}</td><td>${region}</td><td>${bw}</td>
         <td>${fmt(mt.loss_pct, '%')}</td>
         <td>${fmt(mt.rtt_avg, ' ms')}</td>
-        <td>${mt.mdev_ms === null || mt.mdev_ms === undefined ? '—' : mt.mdev_ms + ' ms'}</td>
+        <td>${mt.mdev_ms === null || mt.mdev_ms === undefined ? '—' : fmt(mt.mdev_ms, ' ms')}</td>
         <td>${fmt(mt.up_mbits, ' Mbit/s')}</td>
         <td>${fmt(mt.down_mbits, ' Mbit/s')}</td>
         <td>${last}</td>
@@ -1352,9 +1392,16 @@ function renderRunDetail(d) {
       </tr>`;
     }
     if (it.status === 'running') {
+      const p = d.pipeline?.nodes?.[it.id];
+      const phase = p?.reserved ? '接棒待命' : (it.phase || '执行中');
+      const eta = p?.eta != null ? ` · 约 ${pipeTime(p.eta)}后测速` : '';
+      const observed = Number(p?.observed || 0);
+      const detail = observed ? ` · 本段序号 ${observed}/${Number(p.size)}` : '';
+      const progress = p ? `<progress aria-label="Ping 进度（回传序号）" value="${Number(p.sent) + observed}" max="${Number(d.run.ping_count)}"></progress>
+        <span>Ping 已确认 ${Number(p.sent)}/${Number(d.run.ping_count)}${detail}${esc(eta)}</span>` : '';
       return `<tr>
         <td>${name}</td><td>${region}</td><td>${bw}</td>
-        <td colspan="6"><span class="badge running">⏳ ${esc(it.phase || '执行中')}…</span></td>
+        <td colspan="6"><div class="pipeline-progress"><span class="badge running">${esc(phase)}</span>${progress}</div></td>
         <td class="muted">—</td><td class="muted">等待完成</td>
       </tr>`;
     }
@@ -1373,7 +1420,7 @@ function renderRunDetail(d) {
     if (it.status === 'done') {
       content = [mt.ping_block, mt.up_block, mt.down_block].filter(Boolean).join('\n\n') || '（无输出）';
     } else {
-      content = '测试失败';
+      content = it.status === 'failed' ? '测试失败' : '等待测试完成';
     }
     return `<details>
       <summary>后端机器${i + 1}：${esc(it.machine_name)}（${esc(it.machine_region) || '未标记'} · ${esc(it.machine_bandwidth) || '未标记'} · ${esc(it.machine_host)}）</summary>
@@ -1848,7 +1895,7 @@ function renderSchedules() {
       : '<span class="badge stopped">已停用</span>';
     const okCount = Math.max(0, s.run_count - s.fail_count);
     const params = `${s.ip_version === 6 ? 'IPv6' : 'IPv4'} · ${s.udp ? `UDP -b ${esc(s.udp_bandwidth)}` : 'TCP'}`
-      + ` -P ${s.streams} -t ${s.duration}s · 端口 ${s.port} · ping ${s.ping_count}`;
+      + ` -P ${s.streams} -t ${s.duration}s · 端口 ${s.port} · ping ${s.ping_count} · ${PIPE_MODES[s.pipeline_mode]}`;
     const next = expired
       ? '<span class="muted">运行时长已结束</span>'
       : s.enabled
@@ -2074,6 +2121,9 @@ function seedScheduleForm(s) {
   $('sDuration').value = src.duration;
   $('sPort').value = src.port;
   $('sPing').value = src.ping_count;
+  $('sPipeMode').value = s ? s.pipeline_mode || 'legacy' : $('cfgPipeMode').value;
+  $('sPipeCap').value = s ? s.ping_cap || 12 : $('cfgPipeCap').value;
+  syncPipeline('s');
   $('sUdp').checked = !!src.udp;
   $('sUdpBw').value = src.udp_bandwidth || '100M';
   syncUdpControls('sUdp', 'sUdpBw');
@@ -2148,6 +2198,9 @@ function saveSchedule(anchor) {
   const streams = readNum('sStreams', 1, 32, '线程数');
   const duration = readNum('sDuration', 1, 300, '单向时长（秒）');
   const port = readNum('sPort', 1, 65535, 'iperf3 端口');
+  const pipeline_mode = $('sPipeMode').value;
+  const ping_cap = pipeline_mode === 'legacy' ? 12 : readNum('sPipeCap', 1, 64, 'Ping 并发上限');
+  if (ping_cap === null) return;
   const ping_count = readNum('sPing', 1, 2000, 'ping 次数');
   if (streams === null || duration === null || port === null || ping_count === null) return;
   const udp = $('sUdp').checked;
@@ -2159,7 +2212,7 @@ function saveSchedule(anchor) {
   const ports = {};
   const body = {
     name: $('sName').value.trim() || '定时任务', target_id, backend_ids, ip_version,
-    streams, duration, port, ping_count, udp, udp_bandwidth, ports,
+    streams, duration, port, ping_count, udp, udp_bandwidth, ports, pipeline_mode, ping_cap,
     interval_seconds: interval, lifetime_seconds: lifetime,
     on_busy: $('sWait').checked ? 'wait' : 'skip',
   };
@@ -2451,7 +2504,7 @@ function renderScheduleComparison(d) {
   const viewRounds = Number(d.view_rounds ?? rounds.length);
   $('schedDetailMeta').textContent =
     `${s.name} · 每 ${s.interval_text} · 运行 ${s.lifetime_text}`
-    + ` · 已完成 ${s.run_count} 轮`
+    + ` · 已完成 ${s.run_count} 轮 · ${PIPE_MODES[d.comparison_mode]}（排除其他模式 ${d.excluded_rounds || 0} 轮）`
     + `（成功 ${Math.max(0, s.run_count - s.fail_count)} / 失败 ${s.fail_count} / 未跑成 ${s.skip_count}）`
     + ` · 目标机: ${s.target_name} ← ${s.backend_count} 台后端`
     + (rounds.length ? ` · 展示最近 ${viewRounds}/${totalRounds} 轮: ${rounds[0].created_at} ~ ${rounds[rounds.length - 1].created_at}` : '')

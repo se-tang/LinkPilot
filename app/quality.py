@@ -253,19 +253,51 @@ def parse_ping(out):
     m = re.search(r'(\d+)\s*packets transmitted', out or '')
     if m:
         r['pkts_transmitted'] = int(m.group(1))
-    m = re.search(r'(\d+)\s*received', out or '')
+    m = re.search(r'(\d+)\s+(?:packets\s+)?received', out or '')
     if m:
         r['pkts_received'] = int(m.group(1))
     m = re.search(r'([\d.]+)%\s*packet loss', out or '')
     if m:
         r['loss_pct'] = float(m.group(1))
-    m = re.search(r'=\s*([\d.]+)\/([\d.]+)\/([\d.]+)\/([\d.]+)\s*ms', out or '')
+    m = re.search(r'=\s*([\d.]+)\/([\d.]+)\/([\d.]+)(?:/([\d.]+))?\s*ms', out or '')
     if m:
         r['rtt_min'] = float(m.group(1))
         r['rtt_avg'] = float(m.group(2))
         r['rtt_max'] = float(m.group(3))
-        r['mdev_ms'] = float(m.group(4))
+        if m.group(4):
+            r['mdev_ms'] = float(m.group(4))
     return r
+
+
+def checked_ping(raw, expected):
+    """只承认一次完整的发送汇总；ping 在全丢包时可正常返回非零。"""
+    if len(re.findall(r'\d+\s+packets transmitted', raw or '')) != 1:
+        raise ValueError('Ping 缺少或重复发送汇总')
+    part = parse_ping(raw)
+    if (part.get('pkts_transmitted') != expected or
+            not 0 <= part.get('pkts_received', -1) <= expected):
+        raise ValueError(f'Ping 计数异常：预期发出 {expected} 包，实际统计不完整')
+    return part
+
+
+def merge_ping(parts, expected):
+    """按实收加权合并总体方差，计入组间均值偏差，零收包不贡献 RTT。"""
+    sent = sum(p['pkts_transmitted'] for p in parts)
+    received = sum(p['pkts_received'] for p in parts)
+    if sent != expected or sent <= 0:
+        raise ValueError('Ping 总发送数不匹配')
+    result = {'pkts_transmitted': sent, 'pkts_received': received,
+              'loss_pct': (sent - received) * 100 / sent, 'ping_segments': parts}
+    valid = [p for p in parts if p['pkts_received']]
+    if valid and all('rtt_avg' in p for p in valid):
+        avg = sum(p['pkts_received'] * p['rtt_avg'] for p in valid) / received
+        result.update(rtt_min=min(p['rtt_min'] for p in valid), rtt_avg=avg,
+                      rtt_max=max(p['rtt_max'] for p in valid))
+        if all('mdev_ms' in p for p in valid):
+            var = sum(p['pkts_received'] * (p['mdev_ms'] ** 2 + (p['rtt_avg'] - avg) ** 2)
+                      for p in valid) / received
+            result['mdev_ms'] = var ** 0.5
+    return result
 
 
 def ping_block(out):
@@ -278,13 +310,13 @@ def ping_block(out):
     return '\n'.join(keep)
 
 
-def parse_metrics(ping_raw, up_raw, down_raw, omit=0):
+def parse_metrics(ping_raw, up_raw, down_raw, omit=0, *, ping_parts=None, expected=None):
     """把三段原始输出解析为结构化指标（含报告用的三段摘录块）。
 
     iperf3 带 `-J` 时输出 JSON：优先按 JSON 解析，并额外给出每个方向的稳定性
     （区间吞吐的 CV 与 P95）；旧 Agent 的文本输出仍走原来的正则解析。
     """
-    mt = parse_ping(ping_raw)
+    mt = merge_ping(ping_parts, expected) if ping_parts is not None else parse_ping(ping_raw)
     up_json = parse_iperf_json(up_raw)
     down_json = parse_iperf_json(down_raw)
     us, ur, up_iv = up_json if up_json else (*parse_iperf(up_raw), [])
@@ -320,6 +352,9 @@ def parse_metrics(ping_raw, up_raw, down_raw, omit=0):
         mt[f'{tag}_p95_mbits'] = st['p95_mbits'] if st else None
     mt['omit_seconds'] = int(omit or 0)
     mt['ping_block'] = ping_block(ping_raw)
+    if ping_parts and len(ping_parts) > 1:
+        mt['ping_block'] = ('Ping 分段合并：' + ' + '.join(str(p['pkts_transmitted'])
+                            for p in ping_parts) + f' 包，共 {expected} 包\n' + mt['ping_block'])
     mt['up_block'] = json_block(us, ur) if up_json else summary_block(up_raw)
     mt['down_block'] = json_block(ds, dr) if down_json else summary_block(down_raw)
     return mt
@@ -690,6 +725,11 @@ def build_report(run, target, items):
         f"| 机器 | 地区 | 带宽 | 丢包 | RTT | 抖动 | 上行 | 下行 | {'UDP丢包' if udp else '重传'} | 评级 | 说明 |",
         '|---|---|---|---|---|---|---|---|---|---|---|',
     ]
+    if run.get('pipeline_mode') not in (None, 'legacy'):
+        from .pipeline import MODES
+        mode = run['pipeline_mode']
+        sampling = '与本轮测速隔离' if mode == 'precise' else '可能与其他机器测速重叠'
+        lines[2:2] = [f"调度：{MODES.get(mode, '未知')} · Ping {sampling}", '']
     for it in items:
         name = cell(it['machine_name'])
         region = cell(it['machine_region'] or '—')

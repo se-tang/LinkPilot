@@ -1,7 +1,7 @@
 """测试编排：通过 Agent 任务队列远程执行（面板不再直连机器）。
 
 流水线：iperf3 上/下行全局串行（多台同时测速会互相抢带宽，结果作废），
-ping 不占测速通道，与后续机器的 iperf3 并行执行，充分利用等待时间。
+Ping 按模式前置、分段、后置或隔离；通道只由完成回执释放。
 
 测试参数每次可自定义（见 normalize_params / build_iperf_cmd）：
 线程数 -P、单向时长 -t、iperf3 端口 -p、TCP/UDP（-u -b）、ping 次数 -c。
@@ -10,7 +10,10 @@ ping 不占测速通道，与后续机器的 iperf3 并行执行，充分利用�
 用户确认双端都支持 IPv6 时可选择 IPv6 测试。地址取自机器资料
 （心跳观测 + 面板探测，见 db.machine_test_ip）。
 """
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from dataclasses import dataclass, field
 import ipaddress
+import math
 import json
 import re
 import shlex
@@ -19,7 +22,7 @@ import time
 import traceback
 
 from . import agent_jobs as aj
-from . import db, job_types, quality
+from . import db, job_types, pipeline, quality
 
 # 测试参数默认值与上限（前端只做提示，这里才是准入门槛）
 DEFAULT_PARAMS = {'streams': 1, 'duration': 10, 'port': 5201,
@@ -27,6 +30,7 @@ DEFAULT_PARAMS = {'streams': 1, 'duration': 10, 'port': 5201,
 # UDP 目标带宽：必须带单位（-b 100 在 iperf3 里是 100 bit/s，太容易填错）
 _UDP_BW_RE = re.compile(r'^\d{1,5}(?:\.\d{1,3})?[KMG]$')
 
+SWITCH_SECONDS = 1  # 方向切换和下行结束后的本机冷却
 _state_lock = threading.Lock()
 _active = {}  # run_id -> {'stop': bool, 'log': [..]}
 _EVENT_PREFIX = '@@EVENT@@'
@@ -154,7 +158,7 @@ def server_ttl(items, cfg):
     iperf3 全局串行，所以关键路径 ≈ 台数 ×（上行 + 下行 + 切换）；ping 与后续机器的
     iperf3 并行，最后一台的 ping 落在 server 不再被需要之后，因此不计入关键路径。
     结果经 aj.clamp_ttl 收敛到 [300s, 3600s]：台数 × 时长很大时会被压到上限，
-    剩下的靠通道内端口预检自愈重启续期（见 _run_backend）。
+    剩下的靠通道内端口预检自愈重启续期（见 RunPipeline.throughput）。
     """
     n = max(1, len(items or []))
     lane = n * (2 * int(cfg['duration']) + 10)
@@ -240,31 +244,6 @@ class LineBuffer:
             self.buf = ''
 
 
-class Iperf3Lane:
-    """iperf3 测试串行通道：按机器顺序轮流占用，ping 阶段不占通道。"""
-
-    def __init__(self):
-        self.cond = threading.Condition()
-        self.turn = 0
-        self.stopped = False
-
-    def acquire(self, idx):
-        with self.cond:
-            while self.turn != idx and not self.stopped:
-                self.cond.wait(0.5)
-            return not self.stopped
-
-    def release(self):
-        with self.cond:
-            self.turn += 1
-            self.cond.notify_all()
-
-    def stop(self):
-        with self.cond:
-            self.stopped = True
-            self.cond.notify_all()
-
-
 def active_run_id():
     with _state_lock:
         for rid in _active:
@@ -278,6 +257,11 @@ def stop_run(run_id):
         st['stop'] = True
         return True
     return False
+
+
+def pipeline_status(run_id):
+    # The coordinator publishes a new immutable snapshot on each tick.
+    return (_active.get(run_id) or {}).get('pipeline')
 
 
 def get_log(run_id):
@@ -309,6 +293,23 @@ def proto_name(ip_version):
     return 'IPv6' if int(ip_version or 4) == 6 else 'IPv4'
 
 
+def forecast_for(run, cfg):
+    cold = 2 * (cfg['duration'] + omit_seconds(cfg)) + 4
+    return pipeline.Forecast(cold, db.recent_lane_seconds(run))
+
+
+def estimate_run(target_id, backend_ids, ip_version, params):
+    if not backend_ids or len(set(backend_ids)) != len(backend_ids):
+        raise ValueError('请选择不重复的后端机器')
+    cfg = normalize_params(params)
+    opts = pipeline.options(params)
+    sample = dict(cfg, target_id=target_id, ip_version=ip_version, id=2**63 - 1)
+    forecast = forecast_for(sample, cfg)
+    strategy, estimate, baseline = pipeline.recommend(
+        len(backend_ids), forecast.slot, cfg['ping_count'], opts['pipeline_mode'], opts['ping_cap'])
+    return dict(strategy=strategy, slot=forecast.slot, estimate=estimate, baseline=baseline)
+
+
 def start_run(target_id, backend_ids, ip_version=4, params=None,
               source='manual', schedule_id=None, label=''):
     """创建并异步启动一次测试。
@@ -317,6 +318,12 @@ def start_run(target_id, backend_ids, ip_version=4, params=None,
     定时任务的每轮结果要靠它们回填到对应的对比曲线里。
     """
     cfg = normalize_params(params)
+    cfg.update(pipeline.options(params or {}))
+    backend_ids = [int(bid) for bid in backend_ids]
+    if len(set(backend_ids)) != len(backend_ids):
+        raise RuntimeError('后端机器不能重复')
+    if len({cfg['port']} | {cfg['ports'].get(mid, cfg['port']) for mid in backend_ids}) > 32:
+        raise RuntimeError('单轮最多使用 32 个不同端口')
     ip_version = 6 if int(ip_version or 4) == 6 else 4
     proto = proto_name(ip_version)
     with _state_lock:
@@ -353,15 +360,26 @@ def start_run(target_id, backend_ids, ip_version=4, params=None,
     return run_id
 
 
-def _job(machine, kind, params, timeout, log, stop_check):
+def _job(machine, kind, params, timeout, log, stop_check, *, deadline=None, on_line=None):
     """向机器派发一个任务并等待完成，流式转发输出，返回 (exit_code, 输出)。"""
     name = machine['name']
-    job_id = db.create_job(machine['id'], kind, params, timeout)
+    if stop_check:
+        stop_check()
+    if deadline and time.monotonic() >= deadline():
+        return -1, '前置窗口已关闭，未派发'
+    job_id = db.create_job(machine['id'], kind, params, timeout,
+                           run_id=getattr(stop_check, 'run_id', None))
     command_preview = job_types.preview(kind, params)
     log(f'[{name}] 派发任务 #{job_id}: {command_preview[:100]}')
-    lb = LineBuffer(lambda line: log(f'[{name}] {line}'))
+
+    def forward(line):
+        log(f'[{name}] {line}')
+        if on_line:
+            on_line(line)
+
+    lb = LineBuffer(forward)
     offset = 0
-    start = time.time()
+    start = time.monotonic()
     while True:
         if stop_check is not None:
             try:
@@ -379,16 +397,39 @@ def _job(machine, kind, params, timeout, log, stop_check):
             lb.flush()
             code = job['exit_code'] if job['exit_code'] is not None else -1
             return code, out
-        if job['status'] == 'queued' and time.time() - start > 45:
-            db.fail_job(job_id, 'agent 未领取任务（可能离线）')
-            raise RuntimeError(f'[{name}] agent 未领取任务（可能离线），请确认机器在线')
-        if time.time() - start > timeout + 90:
-            db.fail_job(job_id, '任务执行超时')
+        elapsed = time.monotonic() - start
+        if job['status'] == 'queued':
+            if deadline and time.monotonic() >= deadline():
+                if db.withdraw_queued_job(job_id, '前置窗口已关闭'):
+                    return -1, '前置窗口已关闭，任务已撤回'
+                continue
+            if elapsed > 45:
+                if db.withdraw_queued_job(job_id, 'agent 未领取任务（可能离线）'):
+                    raise RuntimeError(f'[{name}] agent 未领取任务（可能离线），请确认机器在线')
+                continue
+        if elapsed > timeout + 90:
+            db.request_job_cancel([job_id])
+            # Busy heartbeats find cancellations only while the job is running.
+            # Allow two cycles for the remote process to exit before failing it.
+            for _ in range(8):
+                time.sleep(.8)
+                if db.get_job(job_id)['status'] != 'running':
+                    break
+            else:
+                db.fail_job(job_id, '任务执行超时')
             raise TimeoutError(f'[{name}] 任务执行超时({timeout}s): {command_preview[:60]}')
         time.sleep(0.8)
 
 
 def _worker(run_id, target, ip_version=4):
+    try:
+        _execute_run(run_id, target, ip_version)
+    finally:
+        with _state_lock:
+            _active.pop(run_id, None)
+
+
+def _execute_run(run_id, target, ip_version):
     st = _active[run_id]
     log_lines = st['log']
 
@@ -410,12 +451,26 @@ def _worker(run_id, target, ip_version=4):
         log_lines.append(_EVENT_PREFIX + json.dumps(payload, ensure_ascii=False))
 
     def stop_check():
-        if st['stop']:
+        if st['stop'] or st.get('abort'):
             raise RunAborted()
 
-    lane = None
-    threads = []
-    started_ports = []           # 本轮真正在目标机起起来的 server 端口（收尾必须全部关掉）
+    stop_check.run_id = run_id
+
+    def close_servers():
+        if not started_ports:
+            return
+        log('=== 回收目标机测速端口 ' + '、'.join(map(str, started_ports)) + ' ===')
+        try:
+            code, out = _job(target, 'stop_server', {'ports': list(started_ports)}, 15, log, None)
+            if code:
+                raise RuntimeError((out or '')[-200:])
+            db.mark_orphan_ports_cleared(run_id)
+            started_ports.clear()
+        except Exception as exc:
+            log(f'[目标] ⚠️ 关闭 iperf3 server 失败（{exc}），保留回收记录及 TTL 兜底')
+
+    started_ports = []  # 包括启动回执尚未收到的端口
+    expiry = {}
     ttl = aj.SERVER_TTL_DEFAULT  # 下面按本轮参数覆盖
     status = 'finished'
     error = ''
@@ -448,6 +503,8 @@ def _worker(run_id, target, ip_version=4):
         # 目标机端口（NAT 同号映射时就是商家映射的那个端口）+ 各机单独指定的连接端口
         tport = target_port_of(cfg)
         ports = serve_ports(items, cfg)
+        if len(ports) > 32:
+            raise RuntimeError('单轮最多使用 32 个不同端口')
         ttl = server_ttl(items, cfg)
         # 开测前体检：发行版自带的 iperf3 常驻服务会一直占着 5201（它的命令行不带 -p，
         # 面板杀不掉也起不来自己的 server），先问清楚，好把提示写进日志和报错里。
@@ -472,14 +529,19 @@ def _worker(run_id, target, ip_version=4):
             f"（正常收尾会立即关闭，此值只兜底面板异常）")
         for p in ports:
             required = (p == tport)
+            # 启动回执也可能丢失或被停止打断，先登记待清理端口。
+            started_ports.append(p)
+            expiry[p] = time.monotonic() + ttl
+            db.update_run(run_id, served_ports=' '.join(str(x) for x in started_ports))
             code, out = _job(
                 target, 'start_server',
                 {'port': p, 'ttl': ttl, 'bind': target_ip}, 30, log, stop_check)
             if code == 0:
-                started_ports.append(p)
-                # 立刻落库：面板万一在这之后崩溃/被重启，下次启动能按这个清单回收 server
-                db.update_run(run_id, served_ports=' '.join(str(x) for x in started_ports))
                 continue
+            # Explicit startup failure: do not later shut down someone else's port.
+            started_ports.remove(p)
+            expiry.pop(p, None)
+            db.update_run(run_id, served_ports=' '.join(map(str, started_ports)))
             if required:
                 msg = f'目标机 iperf3 -s 启动失败（端口 {p}）: ' + (out or '').strip()[-300:]
                 if p in busy_ports:
@@ -493,31 +555,18 @@ def _worker(run_id, target, ip_version=4):
 
         log(f"[目标] iperf3 -s 已就绪（端口 {tport}，{'UDP' if cfg['udp'] else 'TCP'}"
             f"{'，' + str(cfg['streams']) + ' 线程' if cfg['streams'] > 1 else ''}），"
-            f"开始流水线测试：iperf3 串行 / ping 并行")
+            f"开始流水线测试：{pipeline.MODES[run['pipeline_mode']]}")
         event('precheck', 'done', '预检完成',
               f'目标机端口 {tport} 已就绪，开始连接 {len(items)} 台后端机')
 
-        lane = Iperf3Lane()
-        for idx, it in enumerate(items):
-            t = threading.Thread(target=_run_backend,
-                                 args=(lane, st, log, stop_check, target, it, idx, target_ip,
-                                       proto, cfg, ttl, event, run),
-                                 daemon=True)
-            threads.append(t)
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join()
-
+        RunPipeline(run, items, target, cfg, ttl, st, log, event, stop_check, close_servers,
+                    expiry, started_ports).execute()
+        stop_check()
     except RunAborted:
         status = 'stopped'
         error = '用户手动停止测试'
         event('complete', 'stopped', '测试已停止', error)
         log('=== 测试被手动停止 ===')
-        if lane:
-            lane.stop()
-        for t in threads:
-            t.join(timeout=15)
         db.fail_open_items(run_id, '测试被手动停止')
     except Exception as e:
         status = 'failed'
@@ -525,32 +574,12 @@ def _worker(run_id, target, ip_version=4):
         event('complete', 'failed', '测试失败', error)
         log(f'[致命错误] {error}')
         log(traceback.format_exc()[-800:])
-        if lane:
-            lane.stop()
-        for t in threads:
-            t.join(timeout=15)
-        db.fail_open_items(run_id, '目标机异常，未执行')
+        db.fail_open_items(run_id, error)
     finally:
-        if lane:
-            lane.stop()
-        for t in threads:
-            t.join(timeout=15)
-
-        # 任何退出路径（正常结束 / 手动停止 / 异常中断）都必须关掉目标机的 iperf3 server，
-        # 否则端口会一直开到 TTL 到点，期间可能被扫描到并盗刷流量。
-        if started_ports:
-            log('=== 正在关闭目标机 iperf3 server（端口 '
-                + '、'.join(str(p) for p in started_ports) + '）===')
-            try:
-                _job(target, 'stop_server', {'ports': started_ports}, 15, log, None)
-            except Exception as e:
-                log(f'[目标] ⚠️ 关闭 iperf3 server 失败（{e}）；'
-                    f'残留进程会在 {ttl} 秒存活上限到点后自动退出')
-
+        db.request_job_cancel(db.running_job_ids_of_run(run_id))
+        close_servers()
         run = db.get_run(run_id)
         items = db.get_run_items(run_id)
-        db.cancel_queued_jobs([it['machine_id'] for it in items if it['machine_id']] +
-                              [target['id']])
         total = len(items)
         done = sum(1 for i in items if i['status'] == 'done')
         if status == 'finished':
@@ -576,172 +605,394 @@ def _worker(run_id, target, ip_version=4):
               '测试完成' if status != 'failed' else '测试结束',
               summary['overall_label'], details=summary)
         report = quality.build_report(run, target_info, items)
+        if started_ports:
+            error = (error + '；' if error else '') + '目标端口待回收'
+            log('[目标] 关闭尚未确认，后台将继续回收')
         log(f'=== 测试结束，状态: {status}，报告已生成 ===')
         db.finish_run(run_id, status=status, report=report,
                       log_text='\n'.join(log_lines), error=error)
-        with _state_lock:
-            _active.pop(run_id, None)
 
 
-def _run_backend(lane, st, log, stop_check, target, it, idx, target_ip, proto='IPv4', cfg=None,
-                 ttl=aj.SERVER_TTL_DEFAULT, event=None, run=None):
-    """单台后端的流水线：环境检查（并行）→ 等通道 → iperf3 上/下行（串行）→ ping（并行）。
+@dataclass(eq=False)
+class Backend:
+    item: dict
+    stage: str = 'env'
+    machine: dict = None
+    started: float = 0
+    ready_at: float = 0
+    sent: int = 0
+    observed: int = 0
+    size: int = 0
+    attempted: bool = False
+    up: str = ''
+    down: str = ''
+    raw: list = field(default_factory=list)
+    parts: list = field(default_factory=list)
+    lane_seconds: float = 0
+    order: int = 0
+    deadline: float = 0
+    renewed: bool = False
 
-    iperf3 / ping 都用目标地址字面量决定协议族（IPv4 或 IPv6），不再依赖本机默认路由；
-    线程数 / 时长 / 端口 / TCP-UDP 均来自本次测试的参数（cfg）；ttl 用于目标机 server
-    掉线自愈重启时沿用同一个存活上限。
-    """
-    cfg = cfg or dict(DEFAULT_PARAMS)
-    iid = it['id']
-    name = it['machine_name']
-    # 该后端机本次用的端口（逐台可不同），单独的 cfg 供命令拼装使用
-    my_port = item_port(it, cfg)
-    my_cfg = dict(cfg, port=my_port)
-    db.update_item(iid, status='running', phase='检查环境')
-    event = event or (lambda *args, **kwargs: None)
-    log(f"--- 后端 {name} ({it['machine_host']}) 开始 ---")
-    lane_passed = False
-    ping_raw = up_raw = down_raw = ''
-    try:
-        m = db.get_machine(it['machine_id']) if it['machine_id'] else None
-        if not m:
-            raise RuntimeError('机器已被删除，无法执行')
-        if not db.machine_online(m):
-            raise RuntimeError('该机器 Agent 离线，无法执行测试')
+    @property
+    def name(self):
+        return self.item['machine_name']
 
-        # 环境检查与其他机器并行，互不干扰
-        code, out = _job(m, 'ensure_tools', {}, 600, log, stop_check)
-        if code != 0:
+    @property
+    def iid(self):
+        return self.item['id']
+
+
+class RunPipeline:
+    """The coordinator alone moves nodes between stages. Workers run one stage each."""
+
+    def __init__(self, run, items, target, cfg, ttl, st, log, event, stop_check, close_servers,
+                 expiry, started_ports):
+        self.run, self.cfg, self.target = run, cfg, target
+        self.ttl, self.st = ttl, st
+        self.log, self.event, self.stop_check = log, event, stop_check
+        self.close_servers = close_servers
+        self.expiry = expiry
+        self.started_ports = started_ports
+        self.host = run['target_host']
+        self.nodes = [Backend(it) for it in items]
+        self.count = cfg['ping_count']
+        self.requested = run['pipeline_mode']
+        self.cap = len(items) if self.requested == 'legacy' else run['ping_cap']
+        self.forecast = forecast_for(run, cfg)
+        self.mode, self.estimate, self.baseline = pipeline.recommend(
+            len(items), self.forecast.slot, self.count, self.requested, self.cap)
+        self.pending = {}
+        self.current = self.reserved = None
+        self.order = 0
+        self.closing = False
+        self.origin = time.monotonic()
+        self.first_lane = None
+        self.lane_intervals = []
+
+    def execute(self):
+        self.log(f'调度：{pipeline.MODES[self.requested]}，计划 {self.mode}，'
+                 f'单台约 {self.forecast.slot}s，Ping 上限 {self.cap}，'
+                 f'预计 {self.estimate}s（原流程约 {self.baseline}s）')
+        with ThreadPoolExecutor(max_workers=len(self.nodes) + 1,
+                                thread_name_prefix='run-stage') as self.pool:
+            try:
+                for node in self.nodes:
+                    self.submit(node, 'env', self.prepare)
+                while True:
+                    self.stop_check()
+                    for future in list(self.pending):
+                        if future.done():
+                            self.complete(self.pending.pop(future), future)
+                    self.dispatch(time.monotonic())
+                    if not self.pending and all(n.stage in ('done', 'failed') for n in self.nodes):
+                        break
+                    if self.pending:
+                        wait(self.pending, timeout=.4, return_when=FIRST_COMPLETED)
+                    else:  # short gap after a downlink; no Agent slot is occupied
+                        time.sleep(.1)
+            except BaseException:
+                self.st['abort'] = True
+                for future in self.pending:
+                    future.cancel()
+                db.request_job_cancel(db.running_job_ids_of_run(self.run['id']))
+                raise
+
+    def submit(self, node, stage, fn):
+        self.stop_check()
+        node.observed = 0
+        node.stage, node.started = stage, time.monotonic()
+        self.pending[self.pool.submit(fn, node)] = node
+
+    def dispatch(self, now):
+        # A slow environment check or ping must never occupy the lane.
+        node = next((n for n in self.nodes if n.stage == 'ready'), None)
+        if not self.current and node:
+            if self.requested == 'legacy':
+                first = next(n for n in self.nodes if n.stage in ('env', 'ready'))
+                node = first if first.stage == 'ready' else None
+            if node:
+                self.current = node
+                if self.first_lane is None:
+                    self.first_lane = now
+                self.order += 1
+                node.order = self.order
+                waiting = [other.name for other in self.nodes[:self.nodes.index(node)]
+                           if other.stage in ('env', 'pre')]
+                if waiting:
+                    self.log(f'暂跳过环境或 Ping 未完成的节点：{"、".join(waiting)}')
+                self.log(f'[{node.name}] 第 {self.order} 台接手测速通道')
+                self.lane_intervals.append([now - self.origin, None])
+                self.submit(node, 'lane', self.throughput)
+        upcoming = [n for n in self.nodes if n.stage in ('ready', 'pre')]
+        self.reserved = next((n for n in upcoming if n.stage == 'ready'), None)
+        preparing = any(n.stage == 'env' for n in self.nodes)
+        if not (self.current or upcoming or preparing or self.closing):
+            self.closing = True
+            self.pending[self.pool.submit(self.close_servers)] = None
+        free = self.cap - sum(n.stage in ('pre', 'post') for n in self.nodes)
+        if self.mode != 'precise' or self.closing:
+            for n in self.nodes:
+                if free and n.stage == 'tail' and now >= n.ready_at:
+                    n.size = self.count - n.sent
+                    self.submit(n, 'post', self.ping)
+                    free -= 1
+        slot = self.forecast.safe_slot
+        remaining = max(0, slot - (now - self.current.started)) if self.current else 0
+        # Never count unfinished setup as available time. Give the initial wave
+        # a short opportunity to report, without delaying the first throughput job.
+        if (self.current and self.reserved and self.mode in ('whole', 'split') and free
+                and (not preparing or now - self.first_lane >= 4)):
+            overhead = self.forecast.overhead
+            goal = max(remaining + len(upcoming) * slot,
+                       self.first_lane + 2 * slot + self.count + overhead - now)
+            for i, n in enumerate(upcoming):
+                window = remaining + i * slot
+                if (n is self.reserved or n.stage != 'ready' or n.attempted or
+                        window + slot + self.count + overhead <= goal):
+                    continue
+                size = pipeline.prefix(self.mode, self.count, window, overhead=overhead)
+                if not size:
+                    continue
+                n.size, n.attempted = size, True
+                n.deadline = now + window - size - pipeline.GUARD + pipeline.OVERHEAD - overhead
+                self.submit(n, 'pre', self.ping)
+                free -= 1
+                if not free:
+                    break
+        # Pull back only *unclaimed* prefixes if an early failure moves the lane up.
+        for i, n in enumerate(upcoming):
+            if n.stage == 'pre':
+                n.deadline = min(n.deadline, now + remaining + i * slot - n.size - pipeline.GUARD)
+        self.snapshot(now, upcoming)
+
+    def snapshot(self, now, upcoming):
+        slot, overhead = self.forecast.slot, self.forecast.overhead
+        lane_left = max(0, slot - (now - self.current.started)) if self.current else 0
+        eta = {n: round(lane_left + i * slot) for i, n in enumerate(upcoming)}
+        left = lane_left + slot * (len(upcoming) + sum(n.stage == 'env' for n in self.nodes))
+        active = [n for n in self.nodes if n.stage not in ('done', 'failed')]
+        ping_work = 0
+        for n in active:
+            packets = self.count - n.sent
+            if n.stage in ('pre', 'post'):
+                packets -= min(n.size, max(0, now - n.started - overhead))
+            ping_work += packets
+            if n.stage in ('tail', 'post'):
+                left = max(left, packets + overhead)
+            elif n.stage in ('lane', 'ready', 'pre') and packets:
+                tail = max(0, packets - n.size) if n.stage == 'pre' else packets
+                if tail:
+                    left = max(left, eta.get(n, lane_left - slot) + slot + tail + overhead)
+        if self.mode == 'precise' and not self.closing:
+            left = lane_left + slot * (len(upcoming) + sum(n.stage == 'env' for n in active))
+            left += math.ceil(len(active) / self.cap) * (self.count + overhead)
+        self.st['pipeline'] = {
+            'strategy': self.mode, 'estimate': self.estimate, 'baseline': self.baseline,
+            'remaining': math.ceil(max(left, ping_work / self.cap)),
+            'current': self.current.name if self.current else '',
+            'next': self.reserved.name if self.reserved else '',
+            'pings': sum(n.stage in ('pre', 'post') for n in active), 'cap': self.cap,
+            'nodes': {n.iid: {'stage': n.stage, 'reserved': n is self.reserved,
+                              'sent': n.sent, 'size': n.size, 'eta': eta.get(n),
+                              'observed': n.observed if n.stage in ('pre', 'post') else 0}
+                      for n in active}}
+
+    def complete(self, n, future):
+        if n is None:  # cleanup has its own retry in _execute_run.finally
+            future.result()
+            return
+        stage = n.stage
+        elapsed = time.monotonic() - n.started
+        if stage == 'lane':
+            self.lane_intervals[-1][1] = time.monotonic() - self.origin
+            self.current = None
+        try:
+            result = future.result()
+            self.stop_check()
+            if stage == 'env':
+                n.machine = result
+                n.stage = 'ready'
+            elif stage == 'lane':
+                n.lane_seconds = round(elapsed, 3)
+                if not n.renewed:
+                    self.forecast.slots.append(elapsed)
+                n.ready_at = time.monotonic() + SWITCH_SECONDS
+                n.stage = 'tail'
+                db.update_item(n.iid, up_raw=n.up, down_raw=n.down, phase='测速完成，等待 Ping')
+            else:
+                code, raw = result
+                n.raw.append(raw)
+                try:
+                    part = quality.checked_ping(raw, n.size)
+                    if code not in (0, 1):
+                        raise ValueError(f'Ping 退出码 {code}')
+                except ValueError as exc:
+                    if stage != 'pre':
+                        raise
+                    self.log(f'[{n.name}] 前置 Ping 无效，测速后重做完整采样：{exc}')
+                else:
+                    part.update(stage=stage, start_s=round(n.started - self.origin, 3),
+                                end_s=round(time.monotonic() - self.origin, 3))
+                    # These are panel job intervals, not packet-level timestamps.
+                    part['lane_overlap_s'] = round(sum(
+                        max(0, min(part['end_s'], end if end is not None else part['end_s'])
+                            - max(part['start_s'], start))
+                        for start, end in self.lane_intervals), 3)
+                    n.parts.append(part)
+                    n.sent += n.size
+                    self.forecast.overheads.append(elapsed - n.size)
+                n.stage = 'ready' if stage == 'pre' else 'tail'
+                db.update_item(n.iid, ping_raw='\n\n'.join(n.raw))
+            if n.stage == 'ready':
+                db.update_item(n.iid, phase=f'等待测速 · Ping {n.sent}/{self.count}')
+            elif n.stage == 'tail' and n.sent == self.count:
+                self.finish(n)
+        except RunAborted:
+            raise
+        except TimeoutError as exc:
+            if stage == 'lane':
+                raise RuntimeError(f'{n.name} 测速超时，远端状态不明，停止交棒') from exc
+            self.fail(n, exc)
+        except Exception as exc:
+            self.fail(n, exc)
+
+    def finish(self, n):
+        raw = '\n\n'.join(n.raw)
+        accepted = '\n\n'.join(n.raw[-len(n.parts):])
+        mt = quality.parse_metrics(accepted, n.up, n.down, omit=omit_seconds(self.cfg),
+                                   ping_parts=n.parts, expected=self.count)
+        invalid = bidirectional_failure(mt)
+        if invalid:
+            raise RuntimeError(invalid)
+        mt.update(lane_seconds=n.lane_seconds, lane_order=n.order, lane_renewed=n.renewed,
+                  pipeline_strategy=self.mode, pipeline_mode=self.requested)
+        quality.evaluate(mt, n.item, run=self.run)
+        db.update_item(n.iid, status='done', phase='完成', ping_raw=raw, up_raw=n.up,
+                       down_raw=n.down, metrics=json.dumps(mt, ensure_ascii=False))
+        n.stage = 'done'
+        summary = (f"Ping {n.sent} 次 · 丢包 {quality.fmt_num(mt.get('loss_pct'), 2)}% · "
+                   f"RTT {quality.fmt_num(mt.get('rtt_avg'))} ms · {mt.get('rating')}")
+        self.event('ping', 'done', f'{n.name} 测试完成', summary, machine=n.name)
+        self.log(f'[{n.name}] ✅ {summary}')
+
+    def fail(self, n, exc):
+        n.stage = 'failed'
+        error = str(exc) or type(exc).__name__
+        mt = quality.failure_metrics(n.item, error, run=self.run)
+        db.update_item(n.iid, status='failed', phase='失败', error=error, up_raw=n.up,
+                       down_raw=n.down, ping_raw='\n\n'.join(n.raw),
+                       metrics=json.dumps(mt, ensure_ascii=False))
+        self.event('complete', 'failed', f'{n.name} 测试失败', error, machine=n.name)
+        self.log(f'[{n.name}] ❌ {error}')
+
+    def prepare(self, n):
+        db.update_item(n.iid, status='running', phase='检查环境')
+        m = db.get_machine(n.item['machine_id'])
+        if not m or not db.machine_online(m):
+            raise RuntimeError('后端机器不存在或 Agent 离线')
+        code, out = _job(m, 'ensure_tools', {}, 600, self.log, self.stop_check)
+        if code:
             raise RuntimeError('iperf3/ping 检查安装失败: ' + (out or '').strip()[-300:])
+        return m
 
-        tq = target_ip
-        # 防御性校验：目标地址必须是合法 IP，避免任何路径上的命令注入
-        try:
-            ipaddress.ip_address(tq)
-        except ValueError:
-            raise RuntimeError(f'目标机地址无效（{tq!r}），请让 Agent 重新接入以更新 IP')
+    def ping(self, n):
+        label = '提前 Ping' if n.stage == 'pre' else ('补充 Ping' if n.sent else 'Ping')
+        db.update_item(n.iid, phase=f'{label} {n.size} 次')
+        self.log(f'[{n.name}] {label} {n.size} 次，已确认 {n.sent}/{self.count}')
+        deadline = (lambda: n.deadline) if n.stage == 'pre' else None
 
-        # 等待 iperf3 通道（前一台的 iperf3 结束后立刻轮到本机，ping 不占通道）
-        db.update_item(iid, phase='等待 iperf3 通道')
-        if not lane.acquire(idx):
-            raise RunAborted()
-        lane_passed = True
-        try:
-            # 通道内先预检本机要用的端口；不通则尝试自动重启目标机该端口的 server
+        def progress(line):
+            # An observed sequence number is not a confirmed packet count.
+            seq = re.search(r'\b(?:icmp_)?seq[= ](\d{1,5})\b', line)
+            if seq:
+                n.observed = max(n.observed, min(n.size, int(seq.group(1))))
+
+        return _job(n.machine, 'ping', {'host': self.host, 'count': n.size},
+                    n.size + 120, self.log, self.stop_check, deadline=deadline, on_line=progress)
+
+    def throughput(self, n):
+        m, name, iid = n.machine, n.name, n.iid
+        cfg, tq, target = self.cfg, self.host, self.target
+        my_cfg = item_cfg(cfg, n.item)
+        my_port = my_cfg['port']
+        proto = proto_name(self.run['ip_version'])
+        ttl, log, event, stop_check = self.ttl, self.log, self.event, self.stop_check
+        db.update_item(iid, phase='端口预检')
+        # 通道内先预检本机要用的端口；不通则尝试自动重启目标机该端口的 server
+        code, out = _job(m, 'check_port', {'host': tq, 'port': my_port},
+                         15, log, stop_check)
+        # Renew inside the lane, before an otherwise healthy server expires
+        # midway through a long transfer. Each port has its own lifetime.
+        needed = 2 * (cfg['duration'] + omit_seconds(cfg)) + 60
+        if code != 0 or (my_port in self.expiry and self.expiry[my_port] < time.monotonic() + needed):
+            reason = '端口不通' if code else '服务即将到期'
+            log(f"[{name}] {my_port} {reason}，尝试重启目标机 iperf3 server ...")
+            first_attempt = my_port not in self.started_ports
+            if first_attempt:
+                self.started_ports.append(my_port)
+                db.update_run(self.run['id'], served_ports=' '.join(map(str, self.started_ports)))
+            self.expiry[my_port] = time.monotonic() + ttl
+            n.renewed = True
+            code2, out2 = _job(
+                target, 'start_server',
+                {'port': my_port, 'ttl': ttl, 'bind': tq},
+                30, log, stop_check)
+            if code2 != 0:
+                if first_attempt:
+                    self.started_ports.remove(my_port)
+                    self.expiry.pop(my_port, None)
+                    db.update_run(self.run['id'], served_ports=' '.join(map(str, self.started_ports)))
+                raise RuntimeError('目标机 iperf3 server 启动失败: ' + (out2 or '').strip()[-200:])
             code, out = _job(m, 'check_port', {'host': tq, 'port': my_port},
                              15, log, stop_check)
             if code != 0:
-                log(f"[{name}] {my_port} 端口不通，尝试重启目标机 iperf3 server ...")
-                code2, out2 = _job(
-                    target, 'start_server',
-                    {'port': my_port, 'ttl': ttl, 'bind': target_ip},
-                    30, log, stop_check)
-                if code2 != 0:
-                    raise RuntimeError('目标机 iperf3 server 启动失败: ' + (out2 or '').strip()[-200:])
-                code, out = _job(m, 'check_port', {'host': tq, 'port': my_port},
-                                 15, log, stop_check)
-                if code != 0:
-                    hints = ''
-                    if proto == 'IPv6':
-                        hints += '；IPv6 测试需本机与目标机均具备 IPv6 连通性'
-                    if cfg['udp']:
-                        hints += f'；UDP 测试需同时放行 {my_port}/UDP'
-                    raise RuntimeError(
-                        f"目标机 {tq} 的 {my_port} 端口从本机不可达"
-                        f"（请检查目标机防火墙/安全组/NAT 是否放行并映射到 {my_port}{hints}）")
-            event('precheck', 'done', f'{name} 预检完成',
-                  f'目标端口 {my_port} 可达', machine=name)
+                hints = ''
+                if proto == 'IPv6':
+                    hints += '；IPv6 测试需本机与目标机均具备 IPv6 连通性'
+                if cfg['udp']:
+                    hints += f'；UDP 测试需同时放行 {my_port}/UDP'
+                raise RuntimeError(
+                    f"目标机 {tq} 的 {my_port} 端口从本机不可达"
+                    f"（请检查目标机防火墙/安全组/NAT 是否放行并映射到 {my_port}{hints}）")
+        event('precheck', 'done', f'{name} 预检完成',
+              f'目标端口 {my_port} 可达', machine=name)
 
-            cmd_up = build_iperf_cmd(tq, my_cfg)
-            db.update_item(iid, phase='上行测试')
-            log(f'[{name}] $ {cmd_up}   （{proto}）')
-            code, up_raw = _job(
-                m, 'iperf_client',
-                {'host': tq, 'port': my_port, 'duration': cfg['duration'],
-                 'streams': cfg['streams'], 'udp': cfg['udp'],
-                 'udp_bandwidth': cfg['udp_bandwidth'], 'reverse': False,
-                 'json': True, 'omit': omit_seconds(cfg)},
-                cfg['duration'] + 60, log, stop_check)
-            if code != 0:
-                raise RuntimeError('上行测试失败: ' + (up_raw or '').strip()[-200:])
-            up_s, up_r, _up_iv = quality.parse_iperf_any(up_raw)
-            event('uplink', 'done', f'{name} 上行完成',
-                  f"发送 {quality.fmt_num(up_s['mbits'] if up_s else None)} Mbit/s，"
-                  f"接收 {quality.fmt_num(up_r['mbits'] if up_r else None)} Mbit/s",
-                  machine=name)
-            time.sleep(1)
-
-            cmd_down = build_iperf_cmd(tq, my_cfg, reverse=True)
-            db.update_item(iid, phase='下行测试')
-            log(f'[{name}] $ {cmd_down}   （{proto}）')
-            code, down_raw = _job(
-                m, 'iperf_client',
-                {'host': tq, 'port': my_port, 'duration': cfg['duration'],
-                 'streams': cfg['streams'], 'udp': cfg['udp'],
-                 'udp_bandwidth': cfg['udp_bandwidth'], 'reverse': True,
-                 'json': True, 'omit': omit_seconds(cfg)},
-                cfg['duration'] + 60, log, stop_check)
-            if code != 0:
-                raise RuntimeError('下行测试失败: ' + (down_raw or '').strip()[-200:])
-            down_s, down_r, _down_iv = quality.parse_iperf_any(down_raw)
-            event('downlink', 'done', f'{name} 下行完成',
-                  f"发送 {quality.fmt_num(down_s['mbits'] if down_s else None)} Mbit/s，"
-                  f"接收 {quality.fmt_num(down_r['mbits'] if down_r else None)} Mbit/s",
-                  machine=name)
-        finally:
-            lane.release()  # 无论如何立刻让出通道，下一台马上开始 iperf3
-        time.sleep(1)
-
-        # ping 不占通道，与后续机器的 iperf3 并行
-        cmd_ping = f'ping -c {cfg["ping_count"]} -i 1 {shlex.quote(tq)}'
-        db.update_item(iid, phase=f"ping {cfg['ping_count']}次（约{cfg['ping_count']}秒）")
-        log(f"[{name}] $ {cmd_ping}  （约需 {cfg['ping_count']} 秒，与其它机器的 iperf3 并行）")
-        code, ping_raw = _job(m, 'ping', {'host': tq, 'count': cfg['ping_count']},
-                              cfg['ping_count'] + 120, log, stop_check)
-        if 'packets transmitted' not in (ping_raw or ''):
-            raise RuntimeError('ping 失败: ' + (ping_raw or '').strip()[-200:])
-
-        metrics = quality.parse_metrics(ping_raw, up_raw, down_raw,
-                                        omit=omit_seconds(cfg))
-        invalid = bidirectional_failure(metrics)
-        if invalid:
-            raise RuntimeError(invalid)
-        quality.evaluate(metrics, it, run=run)
-        db.update_item(iid, status='done', phase='完成', ping_raw=ping_raw, up_raw=up_raw,
-                       down_raw=down_raw,
-                       metrics=json.dumps(metrics, ensure_ascii=False))
-        event('ping', 'done', f'{name} Ping 完成',
-              f"丢包 {quality.fmt_num(metrics.get('loss_pct'), 2)}%，"
-              f"RTT {quality.fmt_num(metrics.get('rtt_avg'))} ms，"
-              f"抖动 {quality.fmt_num(metrics.get('mdev_ms'), 2)} ms",
+        cmd_up = build_iperf_cmd(tq, my_cfg)
+        db.update_item(iid, phase='上行测试')
+        log(f'[{name}] $ {cmd_up}   （{proto}）')
+        code, n.up = _job(
+            m, 'iperf_client',
+            {'host': tq, 'port': my_port, 'duration': cfg['duration'],
+             'streams': cfg['streams'], 'udp': cfg['udp'],
+             'udp_bandwidth': cfg['udp_bandwidth'], 'reverse': False,
+             'json': True, 'omit': omit_seconds(cfg)},
+            cfg['duration'] + 60, log, stop_check)
+        if code != 0:
+            raise RuntimeError('上行测试失败: ' + (n.up or '').strip()[-200:])
+        up_s, up_r, _up_iv = quality.parse_iperf_any(n.up)
+        event('uplink', 'done', f'{name} 上行完成',
+              f"发送 {quality.fmt_num(up_s['mbits'] if up_s else None)} Mbit/s，"
+              f"接收 {quality.fmt_num(up_r['mbits'] if up_r else None)} Mbit/s",
               machine=name)
-        extra = ''
-        if metrics.get('udp'):
-            extra = (f"| UDP 丢包 {quality.fmt_num(metrics.get('up_udp_loss_pct'), 2)}%/"
-                     f"{quality.fmt_num(metrics.get('down_udp_loss_pct'), 2)}% ")
-        log(f"[{name}] ✅ 完成 | 上行 {quality.fmt_num(metrics.get('up_mbits'))} Mbit/s "
-            f"| 下行 {quality.fmt_num(metrics.get('down_mbits'))} Mbit/s "
-            f"| 丢包 {quality.fmt_num(metrics.get('loss_pct'))}% " + extra
-            + f"| 评价: {metrics.get('rating')}")
-    except RunAborted:
-        failed_metrics = quality.failure_metrics(it, '手动停止', run=run)
-        db.update_item(iid, status='failed', error='手动停止', ping_raw=ping_raw,
-                       up_raw=up_raw, down_raw=down_raw,
-                       metrics=json.dumps(failed_metrics, ensure_ascii=False))
-        event('complete', 'stopped', f'{name} 已停止', '用户手动停止', machine=name)
-        log(f'[{name}] ⏹ 已停止')
-    except Exception as e:
-        failed_metrics = quality.failure_metrics(it, str(e), run=run)
-        db.update_item(iid, status='failed', error=str(e), ping_raw=ping_raw,
-                       up_raw=up_raw, down_raw=down_raw,
-                       metrics=json.dumps(failed_metrics, ensure_ascii=False))
-        event('complete', 'failed', f'{name} 测试失败', str(e), machine=name)
-        log(f'[{name}] ❌ 失败: {e}')
-    finally:
-        if not lane_passed:
-            # 失败/中止也要把轮次让出去，避免阻塞后面的机器
-            if lane.acquire(idx):
-                lane.release()
+        time.sleep(SWITCH_SECONDS)
+
+        cmd_down = build_iperf_cmd(tq, my_cfg, reverse=True)
+        db.update_item(iid, phase='下行测试')
+        log(f'[{name}] $ {cmd_down}   （{proto}）')
+        code, n.down = _job(
+            m, 'iperf_client',
+            {'host': tq, 'port': my_port, 'duration': cfg['duration'],
+             'streams': cfg['streams'], 'udp': cfg['udp'],
+             'udp_bandwidth': cfg['udp_bandwidth'], 'reverse': True,
+             'json': True, 'omit': omit_seconds(cfg)},
+            cfg['duration'] + 60, log, stop_check)
+        if code != 0:
+            raise RuntimeError('下行测试失败: ' + (n.down or '').strip()[-200:])
+        down_s, down_r, _down_iv = quality.parse_iperf_any(n.down)
+        event('downlink', 'done', f'{name} 下行完成',
+              f"发送 {quality.fmt_num(down_s['mbits'] if down_s else None)} Mbit/s，"
+              f"接收 {quality.fmt_num(down_r['mbits'] if down_r else None)} Mbit/s",
+              machine=name)
 
 
 # ---------------- 地址探测（后台补齐机器的 IPv4 / IPv6） ----------------
@@ -797,6 +1048,8 @@ def clear_orphan_servers(force=False):
     """回收「面板重启时被中断」遗留的目标机 iperf3 server；返回回收成功的 run 列表。"""
     done = []
     for rec in db.runs_with_orphan_ports():
+        if active_run_id():
+            break
         mid = rec['target_id']
         m = db.get_machine(mid)
         if not m or not db.machine_online(m):
@@ -809,7 +1062,9 @@ def clear_orphan_servers(force=False):
             db.mark_orphan_ports_cleared(rec['id'])
             continue
         try:
-            _job(m, 'stop_server', {'ports': ports}, 15, lambda _s: None, None)
+            code, _ = _job(m, 'stop_server', {'ports': ports}, 15, lambda _s: None, None)
+            if code:
+                raise RuntimeError('目标机关闭失败')
         except Exception as e:
             _orphan_next[rec['id']] = time.time() + _ORPHAN_RETRY_SECONDS
             print(f'[回收] 机器「{m["name"]}」端口 {ports} 的残留 server 未回收：{e}', flush=True)

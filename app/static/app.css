@@ -1118,6 +1118,14 @@ body.machine-dragging * { cursor: grabbing !important; }
 .params-grid > .chk { min-height: 34px; margin: 0 !important; }
 .run-params-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin: 0; }
 .run-params-grid > .field:last-child { grid-column: 1 / -1; }
+.pipeline-controls { grid-column: 1 / -1; display: grid; grid-template-columns: minmax(0,1fr) 108px; gap: 6px 10px; width: 100%; min-width: 0; }
+.pipeline-controls .field { margin: 0; min-width: 0; }
+.pipeline-controls select, .pipeline-controls input { width: 100%; min-width: 0; }
+.pipeline-controls small { grid-column: 1/-1; line-height: 1.5; }
+.pipeline-status:not([hidden]) { display: flex; gap: 4px 18px; flex-wrap: wrap; margin: 10px 0; font-size: 13px; overflow-wrap: anywhere; }
+.pipeline-progress { display: flex; gap: 6px 12px; align-items: center; flex-wrap: wrap; font-variant-numeric: tabular-nums; }
+.pipeline-progress progress { width: 72px; height: 8px; }
+@media (max-width: 480px) { .pipeline-controls { grid-template-columns: minmax(0,1fr); } }
 .run-submit { width: 100%; min-height: 40px; font-size: 14px; margin-top: 4px; }
 
 /* ---------------- Badges, Dots, Ratings ---------------- */

@@ -11,12 +11,11 @@
   * 乱序调用 due_schedules 不会重复触发：触发前先把 next_run_at 推到未来。
 """
 import datetime
-import json
 import threading
 import time
 import traceback
 
-from . import db, quality, runner
+from . import db, pipeline, quality, runner
 
 # 检查周期：比最短间隔（5 分钟）小得多，保证不会漏掉任何一轮
 TICK_SECONDS = 5
@@ -108,9 +107,14 @@ def normalize_schedule(data, base=None):
                 continue
             if 1 <= p <= 65535:
                 ports[mid] = p
+    try:
+        tuning = pipeline.options({**base, **data})
+    except ValueError as exc:
+        raise InvalidSchedule(str(exc)) from exc
     enabled = pick('enabled', True)
     enabled = 0 if str(enabled) in ('0', 'False', 'false', '') else 1
     return {
+        **tuning,
         'name': name,
         'enabled': enabled,
         'target_id': target_id,
@@ -258,6 +262,7 @@ def trigger(sid, planned_at=None, manual=False):
         return False, err
 
     params = {
+        **pipeline.options(s),
         'streams': s['streams'], 'duration': s['duration'], 'port': s['port'],
         'udp': bool(s['udp']), 'udp_bandwidth': s['udp_bandwidth'],
         'ping_count': s['ping_count'], 'ports': s.get('ports') or {},
@@ -454,6 +459,10 @@ def comparison_data(sid, limit=ROUND_LIMIT, view_limit=None):
         s = _snapshot_schedule(sid, window)
     if not s:
         return None
+    # Use the newest actual round, not unsampled edits to the schedule.
+    mode = window[-1]['run'].get('pipeline_mode', 'legacy') if window else s.get('pipeline_mode', 'legacy')
+    original_count = len(window)
+    window = [entry for entry in window if entry['run'].get('pipeline_mode', 'legacy') == mode]
     machines = []
     index = {}
     rounds = []
@@ -544,7 +553,9 @@ def comparison_data(sid, limit=ROUND_LIMIT, view_limit=None):
         lifetime_rounds = int((s or {}).get('run_count') or 0)
     except (TypeError, ValueError):
         lifetime_rounds = 0
-    total_rounds = max(len(rounds), lifetime_rounds)
+    # If modes changed, the lifetime count includes incomparable rounds.
+    total_rounds = (len(rounds) if original_count != len(window)
+                    else max(len(rounds), lifetime_rounds))
     view_rounds = rounds
     machines_out = machines
     if view_limit and view_limit > 0:
@@ -556,6 +567,7 @@ def comparison_data(sid, limit=ROUND_LIMIT, view_limit=None):
         ]
 
     return {
+        'comparison_mode': mode, 'excluded_rounds': original_count - len(window),
         'schedule': schedule_summary(s),
         'rounds': view_rounds,
         'machines': [{'key': str(m['key']), 'name': m['name'], 'region': m['region'],
@@ -590,6 +602,7 @@ def build_comparison_report(sid, limit=ROUND_LIMIT, view_limit=VIEW_ROUNDS):
         f"| 目标机器 | {s['target_name']}（{quality.mask_ip(s.get('target_host') or '')}） |",
         f"| 后端线路 | {'、'.join(s['backend_names']) or '—'} |",
         f"| 测试参数 | {proto} · {kind} · -P {s['streams']} · 上/下行各 {s['duration']} 秒 · 端口 {s['port']} · ping {s['ping_count']} 次 |",
+        f"| 采样口径 | {pipeline.MODES[data['comparison_mode']]} · 排除其他调度模式 {data['excluded_rounds']} 轮 |",
         f"| 执行周期 | 每 {s['interval_text']} |",
         f"| 运行时长 | {s['lifetime_text']}"
         + (f" · 计划结束 {s['ends_at']}" if s.get('ends_at') else ' · 不会自动停止') + ' |',

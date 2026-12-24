@@ -347,6 +347,18 @@
             <div class="field"><label>UDP 带宽/流</label>
               <input id="cfgUdpBw" value="100M" placeholder="100M" disabled></div>
           </div>
+          <div class="pipeline-controls">
+            <div class="field"><label for="cfgPipeMode">测试调度</label>
+              <select id="cfgPipeMode">
+                <option value="whole">均衡 · 连续 Ping</option>
+                <option value="split">智能快速 · 允许分段</option>
+                <option value="precise">精准隔离 · 测速后统一 Ping</option>
+                <option value="legacy">原流程 · 逐台测速后 Ping</option>
+              </select></div>
+            <div class="field"><label for="cfgPipeCap">Ping 并发上限</label>
+              <input type="number" id="cfgPipeCap" value="12" min="1" max="64" step="1"></div>
+            <small class="muted" id="cfgPipeHint"></small>
+          </div>
           <button class="primary run-submit" data-action="startRun">开始测试</button>
         </div>
       </div>
@@ -464,6 +476,7 @@
         <button class="small danger" data-action="stopCurrentRun">⏹ 停止</button>
       </div>
     </div>
+    <div id="pipelineStatus" class="pipeline-status" hidden></div>
     <p class="muted" id="runDetailMeta" style="margin:4px 0"></p>
     <div id="runSummary" class="run-summary hidden"></div>
     <h3>测试事件 <label class="chk" style="display:inline-flex;margin-left:10px;font-weight:400"><input type="checkbox" id="autoScroll" checked> 自动滚动</label></h3>
@@ -606,6 +619,18 @@
           <input type="number" id="sPort" value="5201" min="1" max="65535" step="1"></div>
         <div class="field" style="width:110px;margin-bottom:0"><label>ping 次数 -c</label>
           <input type="number" id="sPing" value="200" min="1" max="2000" step="1"></div>
+          <div class="pipeline-controls">
+            <div class="field"><label for="sPipeMode">测试调度</label>
+              <select id="sPipeMode">
+                <option value="whole">均衡 · 连续 Ping</option>
+                <option value="split">智能快速 · 允许分段</option>
+                <option value="precise">精准隔离 · 测速后统一 Ping</option>
+                <option value="legacy">原流程 · 逐台测速后 Ping</option>
+              </select></div>
+            <div class="field"><label for="sPipeCap">Ping 并发上限</label>
+              <input type="number" id="sPipeCap" value="12" min="1" max="64" step="1"></div>
+            <small class="muted" id="sPipeHint"></small>
+          </div>
         <label class="chk" style="margin-bottom:6px"><input type="checkbox" id="sUdp"> 📦 UDP</label>
         <div class="field" style="width:120px;margin-bottom:0"><label>UDP 带宽/流</label>
           <input id="sUdpBw" value="100M" placeholder="100M" disabled></div>

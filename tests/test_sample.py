@@ -869,11 +869,12 @@ def test_server_lifecycle():
                              runner.normalize_params({'duration': 300}))
     assert many == aj.SERVER_TTL_MAX == 3600, many               # 超长测封顶，靠预检自愈续期
 
-    # 5) 回归护栏：关闭动作必须在 _worker 的 finally 里（正常结束 / 手动停止 / 异常
+    # 5) 回归护栏：关闭动作必须在 _execute_run 的 finally 里（正常结束 / 手动停止 / 异常
     #    都要收尾），而不是只在成功路径上关一次
-    src = inspect.getsource(runner._worker)
+    src = inspect.getsource(runner._execute_run)
     assert len(src.split('finally:')) == 2, src
-    assert "'stop_server'" in src.split('finally:', 1)[1], src
+    assert 'close_servers()' in src.split('finally:', 1)[1], src
+    assert "_job(target, 'stop_server'" in src, src
     assert 'started_ports' in src, src
 
     # 6) 真执行（仅 Linux + bash）：直接源码执行 Agent 内嵌的白名单处理函数
@@ -1628,9 +1629,12 @@ def test_security_hardening():
         base_url=f'http://127.0.0.1:{app_mod.AGENT_INTERNAL_PORT}')
     assert isolated.status_code == 404, isolated.get_data(as_text=True)
 
-    for path in (db.DB_PATH, db.SECRET_PATH):
-        mode = stat.S_IMODE(os.stat(path).st_mode)
-        assert mode & 0o077 == 0, (path, oct(mode))
+    if os.name == 'posix':
+        for path in (db.DB_PATH, db.SECRET_PATH):
+            mode = stat.S_IMODE(os.stat(path).st_mode)
+            assert mode & 0o077 == 0, (path, oct(mode))
+    else:
+        print('跳过 POSIX 权限位检查（Windows stat 不能表示 NTFS ACL）')
 
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     with open(os.path.join(root, 'app', 'agent', 'install.sh'), encoding='utf-8') as f:

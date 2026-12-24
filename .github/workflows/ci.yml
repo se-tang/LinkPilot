@@ -32,6 +32,8 @@ jobs:
       - name: 单元 / 回归测试
         run: |
           python tests/test_sample.py
+          python tests/test_pipeline.py
+          node --check app/static/app.js
           python tests/test_bottleneck_rating.py
           python tests/test_job_upgrade.py
           python tests/test_data_retention.py

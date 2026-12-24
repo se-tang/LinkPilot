@@ -18,13 +18,13 @@ from urllib.parse import urlsplit
 
 from flask import (Flask, Response, g, jsonify, redirect, render_template, request,
                    session, stream_with_context)
-from werkzeug.security import check_password_hash, generate_password_hash
+from werkzeug.security import check_password_hash
 
 from . import db, job_types, quality, runner, scheduler
 
 # 版本号：这是唯一权威（面板页面、部署横幅、install.sh 都从/沿用它取）。
 # 还在测试阶段，因此用 0.x 版本号。
-APP_VERSION = '0.10.8'
+APP_VERSION = '0.11.0'
 
 app = Flask(__name__)
 app.json.ensure_ascii = False
@@ -906,6 +906,17 @@ def api_geo_test():
 
 # ---------------- 测试任务 ----------------
 
+@app.post('/api/runs/estimate')
+def api_run_estimate():
+    data = request.get_json(force=True, silent=True) or {}
+    try:
+        return jsonify(runner.estimate_run(
+            int(data.get('target_id')), [int(i) for i in (data.get('backend_ids') or [])],
+            6 if str(data.get('ip_version')) == '6' else 4, data))
+    except (TypeError, ValueError, RuntimeError) as exc:
+        return jsonify({'error': str(exc)}), 400
+
+
 @app.post('/api/runs')
 def api_run_create():
     data = request.get_json(force=True, silent=True) or {}
@@ -957,6 +968,7 @@ def api_run_detail(rid):
         'run': run,
         'items': items,
         'summary': quality.run_summary(run, items),
+        'pipeline': runner.pipeline_status(rid),
         'events': log_data['events'],
         'log': log_data['raw_lines'],
     })
@@ -971,7 +983,7 @@ def api_run_stop(rid):
     标记，Agent 执行期间的忙碌心跳会读到并 kill 掉自己启动的子进程。
     """
     stopped = runner.stop_run(rid)
-    cancelled = db.request_job_cancel(db.running_job_ids_of_run(rid))
+    cancelled = db.request_job_cancel(db.running_job_ids_of_run(rid)) if stopped else 0
     if not stopped and not cancelled:
         return jsonify({'error': '该测试未在运行'}), 400
     return jsonify({'ok': True, 'cancelled_jobs': cancelled})
@@ -1345,7 +1357,7 @@ def api_run_export_csv(rid):
     rows = [[
         '机器', '地区', '带宽', '端口', '状态', '上行Mbit/s', '下行Mbit/s', '丢包%',
         'RTTms', '抖动ms', '重传', '上行CV%', '下行CV%', '上行P95', '下行P95',
-        '评级', '说明',
+        '评级', '说明', '调度模式', '实际策略', 'Ping 分段包数', '测速顺序',
     ]]
     for it in items:
         mt = it.get('metrics_obj') or {}
@@ -1357,6 +1369,9 @@ def api_run_export_csv(rid):
             mt.get('down_p95_mbits'),
             (mt.get('rating_code') or '') + ' ' + (mt.get('rating_label') or ''),
             mt.get('rating_summary') or it.get('error') or '',
+            run.get('pipeline_mode', 'legacy'), mt.get('pipeline_strategy', ''),
+            '+'.join(str(p['pkts_transmitted']) for p in mt.get('ping_segments', [])),
+            mt.get('lane_order', ''),
         ])
     return _csv_response(rows, f'linkpilot-run-{rid}.csv')
 
@@ -1396,7 +1411,7 @@ def api_schedule_export_csv(sid):
             by_round.setdefault(point['run_id'], {})[machine['name']] = point
     rows = [[
         '轮次', '开始时间', '结束时间', '机器', '状态', '上行Mbit/s', '下行Mbit/s',
-        '丢包%', 'RTTms', '抖动ms', '重传', '评级', '说明',
+        '丢包%', 'RTTms', '抖动ms', '重传', '评级', '说明', '调度模式',
     ]]
     for rnd in data['rounds']:
         points = by_round.get(rnd['run_id'], {})
@@ -1408,7 +1423,7 @@ def api_schedule_export_csv(sid):
                 rnd['run_id'], rnd['created_at'], rnd.get('finished_at') or '', name,
                 point.get('status'), point.get('up'), point.get('down'), point.get('loss'),
                 point.get('rtt'), point.get('mdev'), point.get('retr'),
-                point.get('rating'), point.get('error') or '',
+                point.get('rating'), point.get('error') or '', data['comparison_mode'],
             ])
     return _csv_response(rows, f'linkpilot-schedule-{sid}.csv')
 
