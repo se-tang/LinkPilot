@@ -582,12 +582,25 @@ run_job() {
     check_port)
       host="$(P host)"; port="$(P port)"
       valid_ip "$host" && in_range "$port" 1 65535 || return 2
-      if printf '%s' "$host" | grep -q ':'; then
-        curl -s -o /dev/null --connect-timeout 3 -m 4 "http://[$host]:$port/" >/dev/null 2>&1
+      rc=1
+      if command -v python3 >/dev/null 2>&1; then
+        if python3 - "$host" "$port" <<'PY' >/dev/null 2>&1
+import socket, sys
+with socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=3):
+    pass
+PY
+        then
+          rc=0
+        else
+          rc=$?
+        fi
       else
-        timeout 4 bash -c "exec 3<>/dev/tcp/$host/$port" 2>/dev/null
+        if timeout 4 bash -c 'exec 3<>/dev/tcp/"$1"/"$2" && exec 3>&-' _ "$host" "$port" 2>/dev/null; then
+          rc=0
+        else
+          rc=$?
+        fi
       fi
-      rc=$?
       [ "$rc" = "0" ] && { echo PORT_OK; return 0; }
       echo PORT_BLOCKED; return 1
       ;;

@@ -278,6 +278,13 @@ class AlpineCompatTest(unittest.TestCase):
         self.assertIn('watch-root-requests.sh', self.text)
         self.assertIn('rc-service linkpilot-agent restart', self.text)
 
+    def test_check_port_ipv6_uses_raw_tcp_not_http(self):
+        block = self.text[self.text.index('    check_port)'):self.text.index('    iperf_client)')]
+        self.assertNotIn('curl', block)
+        self.assertNotIn('http://[', block)
+        self.assertIn('socket.create_connection', block)
+        self.assertIn('/dev/tcp/', block)
+
 
 if __name__ == '__main__':
     try:
