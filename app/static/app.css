@@ -570,7 +570,11 @@ h3 { font-size: 13px; color: var(--text); margin: 16px 0 8px; }
 .muted { color: var(--muted); }
 .quiet { color: var(--muted); font-size: 12px; }
 .hint { color: var(--muted); font-size: 12px; margin: 8px 0 0; line-height: 1.6; }
-.hint code { background: var(--code-bg); padding: 1px 5px; border-radius: 4px; font-family: var(--font-mono); }
+.hint code { background: var(--code-bg); padding: 1px 5px; border-radius: 4px; font-family: var(--font-mono); }.bandwidth-pair-fields { margin-top: 2px; }
+.bandwidth-hint { margin-top: -2px; }
+.bw-pair { display: inline-flex; flex-direction: column; gap: 2px; line-height: 1.2; white-space: nowrap; font-size: 11px; color: var(--muted); }
+.bw-pair span:first-child { color: var(--accent); }
+.bw-pair span:last-child { color: var(--lime); }
 .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin: 8px 0; }
 .actions { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
 .chk { display: flex; align-items: center; gap: 6px; font-size: 13px; color: var(--text); }
@@ -1193,7 +1197,25 @@ body.machine-dragging * { cursor: grabbing !important; }
 .sched-actions { min-width: 0; }
 #schedulesBody td, #schedStatsBody td, #schedRoundsBody td, #machinesBody td { word-break: keep-all; }
 #schedStatsBody td { white-space: nowrap; }
-#detailResultTable { min-width: 1080px; }
+#detailResultTable { table-layout: fixed; min-width: 1160px; }
+#detailResultTable th:nth-child(1) { width: 18%; }
+#detailResultTable th:nth-child(2) { width: 8%; }
+#detailResultTable th:nth-child(3) { width: 9%; }
+#detailResultTable th:nth-child(4) { width: 9%; }
+#detailResultTable th:nth-child(5) { width: 14%; }
+#detailResultTable th:nth-child(6) { width: 11%; }
+#detailResultTable th:nth-child(7), #detailResultTable th:nth-child(8) { width: 8%; }
+#detailResultTable th:nth-child(9) { width: 7%; }
+#detailResultTable th:nth-child(10) { width: 16%; }
+#detailResultTable th:nth-child(11) { width: 7%; }
+#detailResultTable td { vertical-align: top; }
+#detailResultTable .result-running td { background: color-mix(in srgb, var(--accent) 2.5%, transparent); }
+#detailResultTable .status-ping { display: grid; grid-template-columns: minmax(48px, 1fr) auto; gap: 2px 7px; align-items: center; min-width: 112px; }
+#detailResultTable .status-ping progress { width: 100%; height: 7px; accent-color: var(--accent); }
+#detailResultTable .status-ping strong { font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+#detailResultTable .status-ping small { grid-column: 1 / -1; color: var(--muted); font-size: 11px; white-space: nowrap; }
+#detailResultTable .eta-cell { color: var(--muted); font-size: 12px; line-height: 1.35; }
+#detailResultTable .status-note { color: var(--muted); font-size: 12px; line-height: 1.35; }
 
 .segmented {
   display: inline-flex;
@@ -1718,3 +1740,94 @@ summary { cursor: pointer; font-weight: 600; }
     animation-iteration-count: 1 !important;
   }
 }
+/* ---------------- Apple-inspired neutral theme ----------------
+   Keep the existing product layout and interactions, but replace the old
+   purple glass treatment with a quieter macOS-style surface system. */
+:root {
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  --bg: #f7f8fa;
+  --card: #ffffff;
+  --card-bg: #ffffff;
+  --surface2: #f1f3f6;
+  --code-bg: #f2f4f7;
+  --input-bg: #ffffff;
+  --header-bg: rgba(247, 248, 250, 0.86);
+  --border: #e5e8ed;
+  --border-strong: #cbd3df;
+  --text: #1b1d22;
+  --muted: #687180;
+  --accent: #0676ed;
+  --accent-strong: #0068d5;
+  --lp-tint: #b9d9ff;
+  --primary: #0073eb;
+  --primary-hover: #0569d0;
+  --btn-bg: #ffffff;
+  --btn-border: #dfe4eb;
+  --btn-hover: #f2f6fb;
+  --mask: rgba(12, 24, 45, 0.46);
+  --shadow: 0 2px 4px rgba(22, 39, 68, 0.025), 0 0 0 1px rgba(27, 39, 56, 0.035);
+  --shadow-lg: 0 24px 80px rgba(22, 39, 68, 0.22);
+  --glow: rgba(6, 118, 237, 0.12);
+  --brand-gradient: none;
+  --rail-bg: #edf0f5;
+  --rail-border: rgba(113, 126, 147, 0.2);
+  --rail-text: #333a45;
+  --rail-muted: #717986;
+  --rail-hover: rgba(78, 100, 130, 0.08);
+  --rail-active: #d9e8fe;
+  --rail-active-text: #0676ed;
+  --radius: 18px;
+  --radius-sm: 11px;
+  --radius-lg: 22px;
+  --green: #20a866;
+  --lime: #0caa98;
+  --orange: #c9790d;
+  --red: #c9344d;
+}
+:is(body, .theme-reveal-page)[data-theme='dark'] {
+  --bg: #16171a;
+  --card: #22252b;
+  --card-bg: #22252b;
+  --surface2: #2b2e34;
+  --code-bg: #1e2025;
+  --input-bg: #1f2227;
+  --header-bg: rgba(22, 23, 26, 0.88);
+  --border: #363940;
+  --border-strong: #505661;
+  --text: #f5f6fa;
+  --muted: #abb2bf;
+  --accent: #60aeff;
+  --accent-strong: #3898ff;
+  --lp-tint: #244b76;
+  --primary: #0878e8;
+  --primary-hover: #2189f4;
+  --btn-bg: #25282e;
+  --btn-border: #40454e;
+  --btn-hover: #2d333c;
+  --mask: rgba(5, 10, 18, 0.68);
+  --shadow: 0 0 0 1px rgba(255, 255, 255, 0.06);
+  --shadow-lg: 0 24px 80px rgba(0, 0, 0, 0.52);
+  --glow: rgba(96, 174, 255, 0.14);
+  --rail-bg: #1d1f24;
+  --rail-border: #363940;
+  --rail-text: #e2e5ea;
+  --rail-muted: #a5adbd;
+  --rail-hover: rgba(255, 255, 255, 0.06);
+  --rail-active: #1f436c;
+  --rail-active-text: #70b8ff;
+  --green: #41d789;
+  --lime: #2bd4b6;
+  --orange: #ffae4d;
+  --red: #ff6d85;
+}
+body { font-family: var(--font-sans); background: var(--bg); color: var(--text); }
+.card, .stat, .run-panel, .modal, .watch-modal, .schedule-detail-card,
+.home-quick { border-radius: var(--radius); box-shadow: var(--shadow); }
+.card, .stat, .run-panel, .modal, .watch-modal, .schedule-detail-card { background: var(--card); }
+.dashboard #appNav { background: var(--rail-bg); box-shadow: none; }
+.dashboard #appNav button.active { background: var(--rail-active); color: var(--rail-active-text); }
+.dashboard #appNav button:hover { background: var(--rail-hover); }
+.primary, button.primary, .submit { background: var(--primary); border-color: var(--primary); box-shadow: 0 2px 5px rgba(0, 91, 190, 0.16); }
+.primary:hover, button.primary:hover, .submit:hover { background: var(--primary-hover); }
+input, select, textarea { border-color: var(--border); background: var(--input-bg); }
+input:focus, select:focus, textarea:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(6, 118, 237, 0.12); }

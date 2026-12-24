@@ -381,6 +381,24 @@ def parse_bw(label):
     return v * 1000.0 if u == 'g' else v
 
 
+def _bandwidth_pair(entity, kind='machine'):
+    """Return (upstream, downstream) Mbit/s with legacy bandwidth fallback."""
+    if kind == 'machine':
+        base = entity.get('machine_bandwidth') or entity.get('bandwidth')
+        up = entity.get('machine_bandwidth_up') or entity.get('bandwidth_up')
+        down = entity.get('machine_bandwidth_down') or entity.get('bandwidth_down')
+    else:
+        base = entity.get('target_bandwidth') or entity.get('bandwidth')
+        up = entity.get('target_bandwidth_up') or entity.get('bandwidth_up')
+        down = entity.get('target_bandwidth_down') or entity.get('bandwidth_down')
+    return parse_bw(up or base), parse_bw(down or base)
+
+
+def _direction_baseline(left, right):
+    values = [v for v in (left, right) if v and v > 0]
+    return min(values) if values else None
+
+
 def _lower_better_severity(value, thresholds):
     if value is None:
         return 'unknown'
@@ -480,29 +498,41 @@ def evaluate(mt, machine, run=None):
         add('丢包率', sev, f'丢包 {fmt_num(loss, 2)}%',
             '存在丢包' if sev != 'ok' else None, loss)
 
-    backend_bw = parse_bw(machine.get('machine_bandwidth') or machine.get('bandwidth'))
-    target_bw = parse_bw(run.get('target_bandwidth'))
-    known = [v for v in (backend_bw, target_bw) if v and v > 0]
-    labeled = min(known) if known else None
-    if backend_bw and backend_bw > 0 and target_bw and target_bw > 0:
-        baseline_text = (f'后端标称 {backend_bw:g}M、目标标称 {target_bw:g}M，'
+    backend_up, backend_down = _bandwidth_pair(machine, 'machine')
+    target_up, target_down = _bandwidth_pair(run, 'target')
+    # up_mbits 是后端 -> 目标的正向吞吐，受后端上行和目标下行共同约束；
+    # down_mbits 是目标 -> 后端的 -R 吞吐，受目标上行和后端下行共同约束。
+    up_baseline = _direction_baseline(backend_up, target_down)
+    down_baseline = _direction_baseline(backend_down, target_up)
+    labeled_values = [v for v in (up_baseline, down_baseline) if v and v > 0]
+    labeled = min(labeled_values) if labeled_values else None
+    legacy_same = bool(backend_up and target_up and backend_up == backend_down and target_up == target_down)
+    if legacy_same:
+        baseline_text = (f'后端标称 {backend_up:g}M、目标标称 {target_up:g}M，'
                          f'取两端较小值 {labeled:g}M 为瓶颈基准')
-    elif labeled:
-        side = '后端' if backend_bw and backend_bw > 0 else '目标'
-        baseline_text = f'仅{side}标称带宽可用，暂以 {labeled:g}M 为参考，另一端带宽未知'
+    elif up_baseline or down_baseline:
+        backend_known = bool(backend_up or backend_down)
+        target_known = bool(target_up or target_down)
+        missing_side = ''
+        if backend_known and not target_known:
+            missing_side = '；仅后端标称带宽可用，另一端带宽未知'
+        elif target_known and not backend_known:
+            missing_side = '；仅目标标称带宽可用，另一端带宽未知'
+        baseline_text = (f'按方向取瓶颈：上行参考后端上行 {fmt_num(backend_up)}M / 目标下行 {fmt_num(target_down)}M '
+                         f'→ {fmt_num(up_baseline)}M；下行参考后端下行 {fmt_num(backend_down)}M / 目标上行 {fmt_num(target_up)}M '
+                         f'→ {fmt_num(down_baseline)}M{missing_side}')
     else:
         baseline_text = '两端均未标记有效带宽，按绝对吞吐评估'
-    for direction, val in (('上行', up), ('下行', down)):
+    for direction, val, direction_base in (('上行', up, up_baseline), ('下行', down, down_baseline)):
         if val is None or float(val) <= 0:
             continue
-        if labeled:
-            pct = float(val) / labeled * 100.0
+        if direction_base:
+            pct = float(val) / direction_base * 100.0
             sev = _higher_better_severity(pct, RATING_THRESHOLDS['throughput_pct'])
-            text = f'{direction} {fmt_num(val)} Mbit/s（{baseline_text}），达成率 {pct:.1f}%'
+            text = f'{direction} {fmt_num(val)} Mbit/s（{baseline_text}），本方向达成率 {pct:.1f}%'
             metric_value = pct
         else:
-            sev = _higher_better_severity(
-                float(val), RATING_THRESHOLDS['throughput_abs_mbps'])
+            sev = _higher_better_severity(float(val), RATING_THRESHOLDS['throughput_abs_mbps'])
             text = f'{direction} {fmt_num(val)} Mbit/s（{baseline_text}）'
             metric_value = float(val)
         tag = f'{direction}吞吐偏低' if sev != 'ok' else None
@@ -559,6 +589,8 @@ def evaluate(mt, machine, run=None):
     detail = '；'.join(d['text'] for d in diagnostics)
     mt.update({
         'throughput_baseline_mbps': labeled,
+        'throughput_baseline_up_mbps': up_baseline,
+        'throughput_baseline_down_mbps': down_baseline,
         'rating_code': code,
         'rating': label,
         'rating_label': label,

@@ -489,8 +489,8 @@
     <div class="tbl-wrap">
       <table id="detailResultTable">
         <thead><tr>
-          <th>后端机器</th><th>地区</th><th>带宽</th><th>丢包率</th><th>RTT avg</th><th>抖动 mdev</th>
-          <th>上行</th><th>下行</th><th id="thRetr">重传</th><th>评级</th><th>说明</th>
+          <th>后端机器</th><th>地区</th><th>带宽</th><th>阶段</th><th>Ping 进度</th><th>预计</th>
+          <th>上行</th><th>下行</th><th>评级</th><th>说明</th><th id="thRetr">重传</th>
         </tr></thead>
         <tbody id="detailTableBody"></tbody>
       </table>
@@ -520,8 +520,13 @@
       </div>
       <div class="grid2">
         <div class="field"><label>地区标记（如 香港 / 洛杉矶）</label><input id="mRegion" placeholder="香港"/></div>
-        <div class="field"><label>带宽标记（如 500M / 1G / 不限）</label><input id="mBandwidth" placeholder="500M"/></div>
+        <div class="field"><label>统一带宽（未分开填写时使用）</label><input id="mBandwidth" placeholder="300M"/></div>
       </div>
+      <div class="grid2 bandwidth-pair-fields">
+        <div class="field"><label>上行标称带宽</label><input id="mBandwidthUp" placeholder="留空继承统一带宽"/></div>
+        <div class="field"><label>下行标称带宽</label><input id="mBandwidthDown" placeholder="留空继承统一带宽"/></div>
+      </div>
+      <p class="hint bandwidth-hint">评分会按方向取链路瓶颈：上行参考“后端上行 / 目标下行”，下行参考“后端下行 / 目标上行”。不填写上下行时，两者默认等于统一带宽。</p>
       <div class="grid2">
         <div class="field"><label>运营商（可选，如 阿里云 / GIA）</label><input id="mIsp" maxlength="32" placeholder="阿里云 / 电信"/></div>
         <div class="field"><label>手动坐标（可选，留空按地区匹配）</label><input id="mCoords" placeholder="纬度,经度 如 22.32,114.17"/></div>

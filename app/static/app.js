@@ -301,7 +301,7 @@ function renderMachines() {
         <div class="quiet">${m.active_job ? '执行中' : (m.online ? '在线' : '离线')}</div></td>
       <td class="machine-address"><span class="badge ${m.role}">${m.role === 'target' ? '目标' : '后端'}</span>
         <div class="quiet">${addrCell(m)}</div></td>
-      <td class="machine-meta">${esc(m.region) || '—'} · ${esc(m.bandwidth) || '—'}${m.isp ? ` · ${esc(m.isp)}` : ''}
+      <td class="machine-meta">${esc(m.region) || '—'} · ${esc(m.bandwidth) || '—'}${(m.bandwidth_up || m.bandwidth_down) ? ` · ↑${esc(m.bandwidth_up || m.bandwidth || '—')} / ↓${esc(m.bandwidth_down || m.bandwidth || '—')}` : ''}${m.isp ? ` · ${esc(m.isp)}` : ''}
         ${m.agent_outdated ? `<span class="badge update" title="面板上的 Agent 脚本比这台机器新；点「更新」可直接推送，无需重跑接入命令">Agent 可更新</span>` : ''}
         <div class="quiet">${esc(m.hostname) || '—'}</div></td>
       <td class="machine-actions"><div class="btn-grid">
@@ -646,7 +646,9 @@ function openMachineForm(m) {
   $('mName').value = m ? m.name : '';
   $('mRole').value = m ? m.role : 'backend';
   $('mRegion').value = m ? m.region : '';
-  $('mBandwidth').value = m ? m.bandwidth : '';
+  $('mBandwidth').value = m ? (m.bandwidth || '') : '';
+  if ($('mBandwidthUp')) $('mBandwidthUp').value = m ? (m.bandwidth_up || m.bandwidth || '') : '';
+  if ($('mBandwidthDown')) $('mBandwidthDown').value = m ? (m.bandwidth_down || m.bandwidth || '') : '';
   if ($('mIsp')) $('mIsp').value = m ? (m.isp || '') : '';
   if ($('mCoords')) $('mCoords').value = m && m.lat && m.lng ? `${m.lat},${m.lng}` : '';
   $('mAddr').value = m ? (m.addr_override || '') : '';
@@ -768,6 +770,8 @@ async function saveMachine() {
   const body = {
     name: $('mName').value, role: $('mRole').value,
     region: $('mRegion').value, bandwidth: $('mBandwidth').value,
+    bandwidth_up: $('mBandwidthUp') ? $('mBandwidthUp').value.trim() : '',
+    bandwidth_down: $('mBandwidthDown') ? $('mBandwidthDown').value.trim() : '',
     isp: $('mIsp') ? $('mIsp').value.trim() : '',
     lat, lng,
     addr_override: $('mAddr').value.trim(),
@@ -1369,50 +1373,48 @@ function renderRunDetail(d) {
   const rows = items.map((it, i) => {
     const region = esc(it.machine_region) || '—';
     const bw = esc(it.machine_bandwidth) || '—';
+    const bwPair = (it.machine_bandwidth_up || it.machine_bandwidth_down)
+      ? `<span class="bw-pair"><span>↑ ${esc(it.machine_bandwidth_up || bw)}</span><span>↓ ${esc(it.machine_bandwidth_down || bw)}</span></span>` : bw;
     const port = it.port && d.run.port && it.port !== d.run.port
       ? ` <span class="muted">:${it.port}</span>` : '';
     const name = `后端机器${i + 1}：${esc(it.machine_name)}${port}`;
     if (it.status === 'done' && it.metrics_obj) {
       const mt = it.metrics_obj;
-      const parts = mt.ping_segments || [];
-      const splitInfo = parts.length > 1 ? `<div class="muted">Ping ${parts.map(p => Number(p.pkts_transmitted)).join(' + ')} 包</div>` : '';
-      const last = udp
-        ? `${fmt(mt.up_udp_loss_pct, '%')} / ${fmt(mt.down_udp_loss_pct, '%')}`
-        : (mt.retr_total ?? '—');
-      return `<tr>
-        <td>${name}${splitInfo}</td><td>${region}</td><td>${bw}</td>
-        <td>${fmt(mt.loss_pct, '%')}</td>
-        <td>${fmt(mt.rtt_avg, ' ms')}</td>
-        <td>${mt.mdev_ms === null || mt.mdev_ms === undefined ? '—' : fmt(mt.mdev_ms, ' ms')}</td>
-        <td>${fmt(mt.up_mbits, ' Mbit/s')}</td>
-        <td>${fmt(mt.down_mbits, ' Mbit/s')}</td>
-        <td>${last}</td>
-        <td>${ratingCellHtml(mt, it.status, it.error)}</td>
-        <td>${ratingExplanationHtml(mt, it.status, it.error)}</td>
+      const last = udp ? `${fmt(mt.up_udp_loss_pct, '%')} / ${fmt(mt.down_udp_loss_pct, '%')}` : (mt.retr_total ?? '—');
+      return `<tr class="result-done">
+        <td>${name}</td><td>${region}</td><td>${bwPair}</td>
+        <td><span class="badge done">完成</span></td><td><span class="metric-inline">${fmt(mt.loss_pct, '%')} 丢包</span></td><td class="muted">—</td>
+        <td>${fmt(mt.up_mbits, ' Mbit/s')}</td><td>${fmt(mt.down_mbits, ' Mbit/s')}</td>
+        <td>${ratingCellHtml(mt, it.status, it.error)}</td><td>${ratingExplanationHtml(mt, it.status, it.error)}</td><td>${last}</td>
       </tr>`;
     }
     if (it.status === 'running') {
-      const p = d.pipeline?.nodes?.[it.id];
-      const phase = p?.reserved ? '接棒待命' : (it.phase || '执行中');
-      const eta = p?.eta != null ? ` · 约 ${pipeTime(p.eta)}后测速` : '';
-      const observed = Number(p?.observed || 0);
-      const detail = observed ? ` · 本段序号 ${observed}/${Number(p.size)}` : '';
-      const progress = p ? `<progress aria-label="Ping 进度（回传序号）" value="${Number(p.sent) + observed}" max="${Number(d.run.ping_count)}"></progress>
-        <span>Ping 已确认 ${Number(p.sent)}/${Number(d.run.ping_count)}${detail}${esc(eta)}</span>` : '';
-      return `<tr>
-        <td>${name}</td><td>${region}</td><td>${bw}</td>
-        <td colspan="6"><div class="pipeline-progress"><span class="badge running">${esc(phase)}</span>${progress}</div></td>
-        <td class="muted">—</td><td class="muted">等待完成</td>
+      const pp = d.pipeline?.nodes?.[it.id] || {};
+      const rawStage = it.phase || '执行中';
+      const stageText = pp.reserved ? '接棒待命'
+        : /等待测速/.test(rawStage) ? '等待测速'
+        : /端口预检/.test(rawStage) ? '端口预检'
+        : /(上行测试|下行测试)/.test(rawStage) ? 'iperf3 测速'
+        : /(Ping|提前 Ping)/i.test(rawStage) ? 'Ping 中' : '执行中';
+      const sent = Number(pp.sent || 0), observed = Number(pp.observed || 0), total = Number(d.run.ping_count || 0);
+      // sent 是已收到并确认的包数；observed 只是 Agent 回传的当前序号，不能当作已确认。
+      const progressValue = Math.min(total, sent);
+      const detail = observed && pp.size ? `本段 ${observed}/${Number(pp.size)}` : '';
+      const eta = pp.eta != null ? `约 ${pipeTime(pp.eta)}后测速` : (stageText === '接棒待命' ? '等待前序测速' : '—');
+      const progress = total ? `<div class="status-ping"><progress aria-label="已确认 Ping 包数" value="${progressValue}" max="${total}"></progress><strong>${progressValue}/${total}</strong><small>${detail || '已确认 Ping'}</small></div>` : '—';
+      return `<tr class="result-running">
+        <td>${name}</td><td>${region}</td><td>${bwPair}</td>
+        <td><span class="badge running" title="${esc(rawStage)}">${esc(stageText)}</span></td><td>${progress}</td><td class="eta-cell">${esc(eta)}</td>
+        <td class="muted">—</td><td class="muted">—</td><td class="muted">—</td><td class="status-note">${esc(stageText === '接棒待命' ? '等待上一台完成后接手' : rawStage)}</td><td class="muted">—</td>
       </tr>`;
     }
     return `<tr>
-      <td>${name}</td><td>${region}</td><td>${bw}</td>
-      <td colspan="6" class="muted">—</td>
-      <td>${ratingCellHtml(it.metrics_obj, it.status, it.error)}</td>
-      <td>${ratingExplanationHtml(it.metrics_obj, it.status, it.error)}</td>
+      <td>${name}</td><td>${region}</td><td>${bwPair}</td><td><span class="badge ${esc(it.status || '')}">${esc(statusText(it.status) || '等待')}</span></td>
+      <td class="muted">—</td><td class="muted">—</td><td class="muted">—</td><td class="muted">—</td>
+      <td>${ratingCellHtml(it.metrics_obj, it.status, it.error)}</td><td>${ratingExplanationHtml(it.metrics_obj, it.status, it.error)}</td><td class="muted">—</td>
     </tr>`;
   }).join('');
-  $('detailTableBody').innerHTML = rows || '<tr><td colspan="10" class="muted">等待执行...</td></tr>';
+  $('detailTableBody').innerHTML = rows || '<tr><td colspan="11" class="muted">等待执行...</td></tr>';
 
   $('rawWrap').innerHTML = items.map((it, i) => {
     const mt = it.metrics_obj || {};

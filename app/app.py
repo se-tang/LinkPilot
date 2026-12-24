@@ -441,8 +441,19 @@ def _machine_fields(data):
                     raise ValueError()
             except ValueError:
                 raise ValueError('坐标格式无效（纬度 -90~90，经度 -180~180）')
+    bandwidth = clean('bandwidth', 32)
+    bandwidth_up = clean('bandwidth_up', 32)
+    bandwidth_down = clean('bandwidth_down', 32)
+    # 未分别填写时继承统一带宽；只填写一侧时，另一侧也继承该值。
+    if not bandwidth_up and not bandwidth_down:
+        bandwidth_up = bandwidth_down = bandwidth
+    elif not bandwidth_up:
+        bandwidth_up = bandwidth_down or bandwidth
+    elif not bandwidth_down:
+        bandwidth_down = bandwidth_up or bandwidth
     return {'name': name, 'role': role,
-            'region': clean('region', 32), 'bandwidth': clean('bandwidth', 32),
+            'region': clean('region', 32), 'bandwidth': bandwidth,
+            'bandwidth_up': bandwidth_up, 'bandwidth_down': bandwidth_down,
             'isp': clean('isp', 32), 'lat': lat, 'lng': lng,
             'addr_override': addr}
 
@@ -1355,7 +1366,7 @@ def api_run_export_csv(rid):
         return jsonify({'error': '测试记录不存在'}), 404
     items = db.get_run_items(rid)
     rows = [[
-        '机器', '地区', '带宽', '端口', '状态', '上行Mbit/s', '下行Mbit/s', '丢包%',
+        '机器', '地区', '带宽', '上行标称', '下行标称', '端口', '状态', '上行Mbit/s', '下行Mbit/s', '丢包%',
         'RTTms', '抖动ms', '重传', '上行CV%', '下行CV%', '上行P95', '下行P95',
         '评级', '说明', '调度模式', '实际策略', 'Ping 分段包数', '测速顺序',
     ]]
@@ -1363,6 +1374,8 @@ def api_run_export_csv(rid):
         mt = it.get('metrics_obj') or {}
         rows.append([
             it.get('machine_name'), it.get('machine_region'), it.get('machine_bandwidth'),
+            it.get('machine_bandwidth_up') or it.get('machine_bandwidth'),
+            it.get('machine_bandwidth_down') or it.get('machine_bandwidth'),
             it.get('port'), it.get('status'), mt.get('up_mbits'), mt.get('down_mbits'),
             mt.get('loss_pct'), mt.get('rtt_avg'), mt.get('mdev_ms'), mt.get('retr_total'),
             mt.get('up_cv_pct'), mt.get('down_cv_pct'), mt.get('up_p95_mbits'),
@@ -1389,6 +1402,8 @@ def api_run_export_json(rid):
             'machine_id': it.get('machine_id'), 'machine_name': it.get('machine_name'),
             'machine_region': it.get('machine_region'),
             'machine_bandwidth': it.get('machine_bandwidth'),
+            'machine_bandwidth_up': it.get('machine_bandwidth_up') or it.get('machine_bandwidth'),
+            'machine_bandwidth_down': it.get('machine_bandwidth_down') or it.get('machine_bandwidth'),
             'port': it.get('port'), 'status': it.get('status'), 'error': it.get('error'),
             'metrics': it.get('metrics_obj'),
         } for it in items],

@@ -68,6 +68,8 @@ CREATE TABLE IF NOT EXISTS machines (
     role TEXT NOT NULL DEFAULT 'backend',
     region TEXT NOT NULL DEFAULT '',
     bandwidth TEXT NOT NULL DEFAULT '',
+    bandwidth_up TEXT NOT NULL DEFAULT '',
+    bandwidth_down TEXT NOT NULL DEFAULT '',
     isp TEXT NOT NULL DEFAULT '',
     lat TEXT NOT NULL DEFAULT '',
     lng TEXT NOT NULL DEFAULT '',
@@ -94,6 +96,8 @@ CREATE TABLE IF NOT EXISTS runs (
     target_host TEXT NOT NULL DEFAULT '',
     target_region TEXT NOT NULL DEFAULT '',
     target_bandwidth TEXT NOT NULL DEFAULT '',
+    target_bandwidth_up TEXT NOT NULL DEFAULT '',
+    target_bandwidth_down TEXT NOT NULL DEFAULT '',
     ip_version INTEGER NOT NULL DEFAULT 4,
     streams INTEGER NOT NULL DEFAULT 1,
     duration INTEGER NOT NULL DEFAULT 10,
@@ -121,6 +125,8 @@ CREATE TABLE IF NOT EXISTS run_items (
     machine_host TEXT NOT NULL DEFAULT '',
     machine_region TEXT NOT NULL DEFAULT '',
     machine_bandwidth TEXT NOT NULL DEFAULT '',
+    machine_bandwidth_up TEXT NOT NULL DEFAULT '',
+    machine_bandwidth_down TEXT NOT NULL DEFAULT '',
     port INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL DEFAULT 'pending',
     phase TEXT NOT NULL DEFAULT '',
@@ -298,6 +304,12 @@ def init_db():
         db.execute('ALTER TABLE run_items ADD COLUMN port INTEGER NOT NULL DEFAULT 0')
     # 目标机在 NAT 后时，其本地监听端口可以与后端机连接端口不同（0 = 跟随默认端口）
     cols_m = [r['name'] for r in db.execute('PRAGMA table_info(machines)').fetchall()]
+    # v0.12：标称带宽按上下行拆分；旧机器沿用原 bandwidth 作为两向默认值。
+    for col in ('bandwidth_up', 'bandwidth_down'):
+        if cols_m and col not in cols_m:
+            db.execute(f"ALTER TABLE machines ADD COLUMN {col} TEXT NOT NULL DEFAULT ''")
+    db.execute("UPDATE machines SET bandwidth_up=bandwidth WHERE bandwidth_up='' AND bandwidth<>''")
+    db.execute("UPDATE machines SET bandwidth_down=bandwidth WHERE bandwidth_down='' AND bandwidth<>''")
     if cols_m and 'sign_key' not in cols_m:
         db.execute("ALTER TABLE machines ADD COLUMN sign_key TEXT NOT NULL DEFAULT ''")
     # v2.7：测试地址按协议族分开保存（agent_ip 仍是「最近一次心跳的来源 IP」）
@@ -322,6 +334,19 @@ def init_db():
         if cols_m and col not in cols_m:
             db.execute(f"ALTER TABLE machines ADD COLUMN {col} TEXT NOT NULL DEFAULT ''")
     cols_r = [r['name'] for r in db.execute('PRAGMA table_info(runs)').fetchall()]
+    for col in ('target_bandwidth_up', 'target_bandwidth_down'):
+        if cols_r and col not in cols_r:
+            db.execute(f"ALTER TABLE runs ADD COLUMN {col} TEXT NOT NULL DEFAULT ''")
+    if cols_r:
+        db.execute("UPDATE runs SET target_bandwidth_up=target_bandwidth WHERE target_bandwidth_up='' AND target_bandwidth<>''")
+        db.execute("UPDATE runs SET target_bandwidth_down=target_bandwidth WHERE target_bandwidth_down='' AND target_bandwidth<>''")
+    cols_items = [r['name'] for r in db.execute('PRAGMA table_info(run_items)').fetchall()]
+    for col in ('machine_bandwidth_up', 'machine_bandwidth_down'):
+        if cols_items and col not in cols_items:
+            db.execute(f"ALTER TABLE run_items ADD COLUMN {col} TEXT NOT NULL DEFAULT ''")
+    if cols_items:
+        db.execute("UPDATE run_items SET machine_bandwidth_up=machine_bandwidth WHERE machine_bandwidth_up='' AND machine_bandwidth<>''")
+        db.execute("UPDATE run_items SET machine_bandwidth_down=machine_bandwidth WHERE machine_bandwidth_down='' AND machine_bandwidth<>''")
     if cols_r and 'ip_version' not in cols_r:
         db.execute('ALTER TABLE runs ADD COLUMN ip_version INTEGER NOT NULL DEFAULT 4')
     # v2.8：测试参数从写死（单线程 / 10 秒 / 5201 / ping 200）改为每次可自定义
@@ -677,10 +702,11 @@ def create_machine(f):
     db = get_db()
     cur = db.execute(
         'INSERT INTO machines '
-        '(name, role, region, bandwidth, isp, lat, lng, addr_override, token, sign_key, update_key, sort_order) '
-        'VALUES (?,?,?,?,?,?,?,?,?,?,?,'
+        '(name, role, region, bandwidth, bandwidth_up, bandwidth_down, isp, lat, lng, addr_override, token, sign_key, update_key, sort_order) '
+        'VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,'
         ' (SELECT COALESCE(MAX(sort_order), -1) + 1 FROM machines))',
         (f['name'], f['role'], f['region'], f['bandwidth'],
+         (f.get('bandwidth_up') or '').strip(), (f.get('bandwidth_down') or '').strip(),
          (f.get('isp') or '').strip(), (f.get('lat') or '').strip(), (f.get('lng') or '').strip(),
          (f.get('addr_override') or '').strip(),
          secrets.token_hex(32), secrets.token_hex(32), secrets.token_hex(32)))
@@ -715,9 +741,10 @@ def reorder_machines(ids):
 
 def update_machine(mid, f):
     db = get_db()
-    db.execute('UPDATE machines SET name=?, role=?, region=?, bandwidth=?, isp=?, lat=?, lng=?, addr_override=? '
+    db.execute('UPDATE machines SET name=?, role=?, region=?, bandwidth=?, bandwidth_up=?, bandwidth_down=?, isp=?, lat=?, lng=?, addr_override=? '
                'WHERE id=?',
                (f['name'], f['role'], f['region'], f['bandwidth'],
+                (f.get('bandwidth_up') or '').strip(), (f.get('bandwidth_down') or '').strip(),
                 (f.get('isp') or '').strip(), (f.get('lat') or '').strip(),
                 (f.get('lng') or '').strip(), (f.get('addr_override') or '').strip(), mid))
     reconcile_watch_tasks(db, commit=False)
@@ -1092,12 +1119,13 @@ def create_run(target, backend_ids, ip_version=4, target_host='', source='manual
     default_port = _valid_port(params.get('port') or 5201)
     ports = params.get('ports') or {}
     cur = db.execute(
-        'INSERT INTO runs (target_id, target_name, target_host, target_region, target_bandwidth, '
+        'INSERT INTO runs (target_id, target_name, target_host, target_region, target_bandwidth, target_bandwidth_up, target_bandwidth_down, '
         'ip_version, streams, duration, port, udp, udp_bandwidth, ping_count, source, schedule_id, pipeline_mode, ping_cap) '
-        'VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+        'VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
         (target['id'], target['name'],
          target_host or (target['agent_ip'] or 'IP待agent上报'),
-         target['region'], target['bandwidth'], ip_version,
+         target['region'], target['bandwidth'], target.get('bandwidth_up') or target['bandwidth'],
+         target.get('bandwidth_down') or target['bandwidth'], ip_version,
          int(params.get('streams') or 1), int(params.get('duration') or 10),
          default_port, 1 if params.get('udp') else 0,
          str(params.get('udp_bandwidth') or '100M'), int(params.get('ping_count') or 200),
@@ -1108,9 +1136,10 @@ def create_run(target, backend_ids, ip_version=4, target_host='', source='manual
         m = get_machine(bid)
         db.execute(
             'INSERT INTO run_items (run_id, machine_id, machine_name, machine_host, '
-            'machine_region, machine_bandwidth, port) VALUES (?,?,?,?,?,?,?)',
+            'machine_region, machine_bandwidth, machine_bandwidth_up, machine_bandwidth_down, port) VALUES (?,?,?,?,?,?,?,?,?)',
             (run_id, m['id'], m['name'], m['agent_ip'] or 'IP待agent上报',
-             m['region'], m['bandwidth'],
+             m['region'], m['bandwidth'], m.get('bandwidth_up') or m['bandwidth'],
+             m.get('bandwidth_down') or m['bandwidth'],
              _port_or_follow(ports.get(bid, ports.get(str(bid))))))
     db.commit()
     return run_id
